@@ -67,7 +67,7 @@ func (r *registrar) register(ctx context.Context, ins *registry.ServiceInstance)
 
 	if r.stopped.Load() {
 		r.mu.Unlock()
-		r.revoke(leaseID)
+		r.revoke(context.Background(), leaseID)
 		return errors.ErrIllegalOperation
 	}
 
@@ -84,72 +84,51 @@ func (r *registrar) register(ctx context.Context, ins *registry.ServiceInstance)
 	}
 
 	if oldLeaseID != 0 {
-		r.revoke(oldLeaseID)
+		r.revoke(context.Background(), oldLeaseID)
 	}
 
 	return nil
 }
 
-// deregister deregisters a service instance.
-//
-// It deletes the service key explicitly first. A failed delete is not fatal: stop revokes the
-// current lease, which reclaims the key as a fallback, so no misleading failure error is returned
-// to the caller.
-func (r *registrar) deregister(ctx context.Context, ins *registry.ServiceInstance) error {
-	defer r.stop()
-
-	key := fmt.Sprintf("/%s/%s/%s", r.registry.opts.namespace, ins.Name, ins.ID)
-
-	if _, err := r.kv.Delete(ctx, key); err != nil {
-		log.Warnf("etcd deregister delete %s failed, will revoke lease instead: %v", key, err)
-	}
-
-	return nil
-}
-
-// stop stops the registrar.
-//
-// It removes the registrar from the registry, cancels the keepalive context and waits for the
-// keepalive goroutine to exit, then revokes the last effective lease and closes the lease client.
-// It is idempotent and returns immediately on repeated calls.
-func (r *registrar) stop() {
+// stop 停止续租并释放注册资源。显式注销先删除成员键，再用同一期限撤销租约。
+// 两种摘除操作只需一项得到确认。Registry.Close 只做租约清理。
+func (r *registrar) stop(ctx context.Context, ins *registry.ServiceInstance) error {
 	if !r.stopped.CompareAndSwap(false, true) {
-		return
+		return errors.ErrIllegalOperation
 	}
+	defer r.registry.registrars.Delete(r.insID)
 
-	// Remove the registrar from the registry first so that a concurrent re-registration does not
-	// hit an already stopped registrar.
-	r.registry.registrars.Delete(r.insID)
-
-	// Cancel the keepalive context and wait for the keepalive goroutine to exit before releasing
-	// resources, so that no in-flight network operation outlives the closed lease client.
 	r.mu.Lock()
 	cancel := r.cancel
 	r.cancel = nil
 	r.mu.Unlock()
-
 	if cancel != nil {
 		cancel()
 	}
-
 	r.wg.Wait()
-
-	// Revoke the last effective lease. The keepalive goroutine has exited and no new lease can be
-	// committed, so the value read here is the final lease.
-	r.mu.Lock()
-	leaseID := r.leaseID
-	r.leaseID = 0
-	r.mu.Unlock()
-
-	if leaseID != 0 {
-		r.revoke(leaseID)
-	}
-
-	if r.lease != nil {
+	defer func() {
 		if err := r.lease.Close(); err != nil {
 			log.Warnf("close lease failed: %v", err)
 		}
+	}()
+
+	var deleteErr error
+	if ins != nil {
+		key := fmt.Sprintf("/%s/%s/%s", r.registry.opts.namespace, ins.Name, ins.ID)
+		_, deleteErr = r.kv.Delete(ctx, key)
+		if deleteErr != nil {
+			log.Warnf("etcd deregister delete %s failed: %v", key, deleteErr)
+		}
 	}
+
+	if r.leaseID == 0 {
+		return deleteErr
+	}
+	revokeErr := r.revoke(ctx, r.leaseID)
+	if deleteErr != nil && revokeErr != nil {
+		return fmt.Errorf("delete member: %w; revoke lease: %w", deleteErr, revokeErr)
+	}
+	return nil
 }
 
 // put writes the key-value pair to etcd and returns the newly granted lease ID.
@@ -160,24 +139,23 @@ func (r *registrar) put(ctx context.Context, key, value string) (clientv3.LeaseI
 	}
 
 	if _, err = r.kv.Put(ctx, key, value, clientv3.WithLease(res.ID)); err != nil {
-		r.revoke(res.ID)
+		r.revoke(ctx, res.ID)
 		return 0, err
 	}
 
 	return res.ID, nil
 }
 
-// revoke revokes leaseID.
-//
-// It revokes with a dedicated timeout context so that an etcd failure does not block for a long
-// time.
-func (r *registrar) revoke(leaseID clientv3.LeaseID) {
-	ctx, cancel := context.WithTimeout(context.Background(), r.registry.opts.timeout)
+// revoke 撤销指定租约，等待上限取调用方剩余期限与 Registry 超时中的较短者。
+func (r *registrar) revoke(ctx context.Context, leaseID clientv3.LeaseID) error {
+	ctx, cancel := context.WithTimeout(ctx, r.registry.opts.timeout)
 	defer cancel()
 
-	if _, err := r.lease.Revoke(ctx, leaseID); err != nil {
+	_, err := r.lease.Revoke(ctx, leaseID)
+	if err != nil {
 		log.Warnf("revoke lease %d failed: %v", leaseID, err)
 	}
+	return err
 }
 
 // keepalive keeps the service lease alive.
@@ -274,7 +252,7 @@ func (r *registrar) renew(ctx context.Context, key, value string, delay time.Dur
 		tcancel()
 		if err == nil {
 			if chKA, err = r.lease.KeepAlive(ctx, newLeaseID); err != nil {
-				r.revoke(newLeaseID)
+				r.revoke(ctx, newLeaseID)
 			}
 		}
 
@@ -289,7 +267,7 @@ func (r *registrar) renew(ctx context.Context, key, value string, delay time.Dur
 		r.mu.Lock()
 		if r.stopped.Load() || r.ctx != ctx {
 			r.mu.Unlock()
-			r.revoke(newLeaseID)
+			r.revoke(ctx, newLeaseID)
 			return nil, false, delay
 		}
 
@@ -298,7 +276,7 @@ func (r *registrar) renew(ctx context.Context, key, value string, delay time.Dur
 		r.mu.Unlock()
 
 		if oldLeaseID != 0 {
-			r.revoke(oldLeaseID)
+			r.revoke(ctx, oldLeaseID)
 		}
 
 		return chKA, true, delay

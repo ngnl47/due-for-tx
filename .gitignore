@@ -34,3 +34,6 @@ go.work.sum
 
 # executable files
 *.exe
+
+# 本地实施工作快照
+/.superpowers/sdd/

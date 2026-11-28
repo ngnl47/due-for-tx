@@ -285,6 +285,23 @@ func (p *Proxy) UnbindNode(ctx context.Context, uid int64, nameAndNID ...string)
 	}
 }
 
+// ReleaseNodeBindings 在关闭阶段释放本节点用户绑定的等待计数，保留远端 Locator。
+// 调用方须先关闭业务准入；本方法仅解除绑定等待，不发布正常退出或允许接管。
+// 随后仍须等完整 Close 返回，再完成最终写回与退出确认；本方法不会替其排水。
+// 已接纳的 Actor 和异步任务仍由原计数等待；重复调用及迟到位置通知不会重复释放。
+// 仅允许 Hang 或已关闭的 Shut 状态，运行期间返回 ErrIllegalOperation；释放后不得恢复 Work。
+func (p *Proxy) ReleaseNodeBindings() error {
+	switch p.node.getState() {
+	case cluster.Hang:
+		p.nodeLinker.ReleaseNodeBindings()
+		return nil
+	case cluster.Shut:
+		return nil
+	default:
+		return errors.ErrIllegalOperation
+	}
+}
+
 // FetchNodeList fetches the node list filtered by states. It returns the node service instances and
 // an error when the node is shut down.
 func (p *Proxy) FetchNodeList(ctx context.Context, states ...cluster.State) ([]*registry.ServiceInstance, error) {

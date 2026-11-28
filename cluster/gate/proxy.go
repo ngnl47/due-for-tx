@@ -68,6 +68,11 @@ func (p *proxy) unbindGate(ctx context.Context, cid, uid int64) error {
 	if p.gate.isShut() {
 		return errors.ErrGateShutdown
 	}
+	userLock := p.gate.userBindings.lock(uid)
+	defer userLock.unlock()
+	if userLock.retained > 0 {
+		return nil
+	}
 	return p.cleanupGate(ctx, cid, uid)
 }
 
@@ -84,11 +89,10 @@ func (p *proxy) cleanupGate(ctx context.Context, cid, uid int64) error {
 	}
 }
 
-// trigger triggers an event.
-//
-// It delivers connect, disconnect and reconnect events to the matching business node. No event is
-// delivered once the context is canceled. A disconnect event is still delivered while the gate is
-// shutting down, so teardown notifications are not lost during Destroy.
+// trigger 向订阅节点尝试投递连接事件。
+// 远端路径只等待有界发送队列接纳，不确认 Node 收到或执行。
+// Disconnect 在 Shut 阶段仍可尝试入队，但 Destroy 关闭链路时允许丢弃未写出的事件。
+// context 取消后不再发起投递，不能将该通知用作必须成功的业务清理屏障。
 func (p *proxy) trigger(ctx context.Context, event cluster.Event, cid, uid int64) {
 	if ctx.Err() != nil {
 		return

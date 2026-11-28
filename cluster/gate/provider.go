@@ -55,87 +55,54 @@ func (p *provider) bindConn(ctx context.Context, cid, uid int64) error {
 		return err
 	}
 
+	// session.bind 可能同步关闭旧连接，不能置于 UID 控制锁内。
+	// 本地身份准备后，定位写入与释放/清理按同一 UID 串行。
+	userLock := p.gate.userBindings.lock(uid)
+	defer userLock.unlock()
 	if !p.gate.session.isBound(cid, uid) {
 		return errors.ErrNotFoundSession
 	}
-
-	// The locator call runs without the user binding lock: a slow locator must not stall the
-	// disconnect cleanup of the users that hash to the same shard. The binding is reconciled
-	// afterwards because a concurrent unbind may have completed while the call was in flight.
 	if err := p.gate.proxy.bindGate(ctx, cid, uid); err != nil {
-		p.rollbackBind(cid, uid)
+		if p.gate.session.isBound(cid, uid) {
+			_ = p.gate.session.unbind(cid, uid)
+		}
+		if cleanupErr := p.gate.cleanupUserBinding(ctx, uid, userLock); cleanupErr != nil {
+			log.Warnf("清理失败绑定的位置失败 uid=%d gid=%s err=%v", uid, p.gate.opts.id, cleanupErr)
+		}
 		return err
 	}
-
 	if !p.gate.session.isBound(cid, uid) {
-		_ = p.cleanupStaleBinding(ctx, uid)
+		if err := p.gate.cleanupUserBinding(ctx, uid, userLock); err != nil {
+			return err
+		}
 		return errors.ErrNotFoundSession
 	}
-
 	return nil
 }
 
-// rollbackBind removes the local binding after a failed locator bind unless a newer binding for
-// the same user replaced it meanwhile.
-func (p *provider) rollbackBind(cid, uid int64) {
-	userLock := p.gate.userBindings.lock(uid)
-	if p.gate.session.isBound(cid, uid) {
-		_ = p.gate.session.unbind(cid, uid)
-	}
-	userLock.unlock()
-}
-
-// unbindPrevious finishes the old identity's location cleanup before a connection changes UID.
-// Only one user lock is held at a time, so concurrent UID swaps cannot reverse the lock order.
+// unbindPrevious 在同一 UID 临界区完成资格检查与本地身份解除。
+// 不同时持有新旧 UID 的锁；清理失败时保留旧身份，允许调用方重试。
 func (p *provider) unbindPrevious(ctx context.Context, cid, uid int64) error {
 	userLock := p.gate.userBindings.lock(uid)
-	bound := p.gate.session.isBound(cid, uid)
-	userLock.unlock()
-	if !bound {
+	defer userLock.unlock()
+	if !p.gate.session.isBound(cid, uid) {
 		return nil
 	}
-
-	// Run the locator cleanup outside the user binding lock. A failure leaves the local identity
-	// unchanged so the caller can retry the UID change.
-	if err := p.gate.proxy.unbindGate(ctx, cid, uid); err != nil {
-		return err
-	}
-
-	userLock = p.gate.userBindings.lock(uid)
-	if p.gate.session.isBound(cid, uid) {
-		_ = p.gate.session.unbind(cid, uid)
-		userLock.unlock()
-		return nil
-	}
-	online, _ := p.gate.session.has(cluster.User, uid)
-	userLock.unlock()
-
-	if online {
-		// A newer bind replaced the old identity while the cleanup was in flight; restore the
-		// locator binding it owns.
-		if err := p.gate.opts.locator.BindGate(ctx, uid, p.gate.opts.id); err != nil {
-			log.Warnf("restore gate binding failed, uid: %d, gid: %s, err: %v", uid, p.gate.opts.id, err)
+	if userLock.retained == 0 {
+		if err := p.gate.proxy.cleanupGate(ctx, cid, uid); err != nil {
+			return err
 		}
 	}
-
+	// 本地可能已被另一 CID 替换；其定位写入要等待同一 UID 锁，无需覆盖写回。
+	_ = p.gate.session.unbind(cid, uid)
 	return nil
 }
 
-// cleanupStaleBinding removes a possibly stale gate binding left by an out-of-lock transition and
-// restores it when the user has been bound again by the time the removal completes. The locator
-// unbind is conditional on the gate ID, so a binding owned by another gate is preserved.
+// cleanupStaleBinding 按当前物理身份与逻辑资格核对条件解绑。
 func (p *provider) cleanupStaleBinding(ctx context.Context, uid int64) error {
-	if err := p.gate.opts.locator.UnbindGate(ctx, uid, p.gate.opts.id); err != nil {
-		return err
-	}
-
-	if online, _ := p.gate.session.has(cluster.User, uid); online {
-		if err := p.gate.opts.locator.BindGate(ctx, uid, p.gate.opts.id); err != nil {
-			log.Warnf("restore gate binding failed, uid: %d, gid: %s, err: %v", uid, p.gate.opts.id, err)
-		}
-	}
-
-	return nil
+	userLock := p.gate.userBindings.lock(uid)
+	defer userLock.unlock()
+	return p.gate.cleanupUserBinding(ctx, uid, userLock)
 }
 
 // Unbind unbinds the user from the gate.
@@ -196,12 +163,18 @@ func (p *provider) Disconnect(ctx context.Context, kind cluster.Session, target 
 
 // Push pushes a message.
 //
-// When the pushed user does not exist (the session is not found), it asynchronously unbinds the
-// user's stale gate binding from the locator unless the user has been bound again meanwhile.
+// 用户无物理连接时异步清理位置；已重绑或仍持有逻辑保留资格的用户不解绑。
 func (p *provider) Push(ctx context.Context, kind cluster.Session, target int64, disconnect bool, buf buffer.Buffer) error {
 	if p.gate.isShut() {
 		buf.Release()
 		return errors.ErrGateShutdown
+	}
+	if handler := p.gate.opts.pushHandler; handler != nil {
+		handled, err := handler(ctx, kind, target, disconnect, buf)
+		if handled || err != nil {
+			buf.Release()
+			return err
+		}
 	}
 
 	if err := p.gate.session.push(kind, target, disconnect, buf); err != nil {
@@ -212,7 +185,7 @@ func (p *provider) Push(ctx context.Context, kind cluster.Session, target int64,
 			// user binding lock for the whole shard.
 			task.Add(func() {
 				userLock := p.gate.userBindings.lock(target)
-				if online, _ := p.gate.session.has(cluster.User, target); !online {
+				if online, _ := p.gate.session.has(cluster.User, target); !online && userLock.retained == 0 {
 					ctx, cancel := context.WithTimeout(p.gate.ctx, 3*time.Second)
 					err := p.gate.opts.locator.UnbindGate(ctx, target, p.gate.opts.id)
 					cancel()
@@ -236,7 +209,7 @@ func (p *provider) Multicast(ctx context.Context, kind cluster.Session, targets 
 		buf.Release()
 		return 0, errors.ErrGateShutdown
 	} else {
-		return p.gate.session.multicast(kind, targets, disconnect, buf)
+		return p.batchPush(ctx, BatchPushRequest{Operation: BatchMulticast, Kind: kind, Targets: targets, Disconnect: disconnect}, buf)
 	}
 }
 
@@ -246,7 +219,7 @@ func (p *provider) Broadcast(ctx context.Context, kind cluster.Session, disconne
 		buf.Release()
 		return 0, errors.ErrGateShutdown
 	} else {
-		return p.gate.session.broadcast(kind, disconnect, buf)
+		return p.batchPush(ctx, BatchPushRequest{Operation: BatchBroadcast, Kind: kind, Disconnect: disconnect}, buf)
 	}
 }
 
@@ -256,7 +229,7 @@ func (p *provider) Publish(ctx context.Context, channel string, disconnect bool,
 		buf.Release()
 		return 0, errors.ErrGateShutdown
 	} else {
-		return p.gate.session.publish(channel, disconnect, buf)
+		return p.batchPush(ctx, BatchPushRequest{Operation: BatchPublish, Channel: channel, Disconnect: disconnect}, buf)
 	}
 }
 
@@ -265,7 +238,7 @@ func (p *provider) Subscribe(ctx context.Context, kind cluster.Session, targets 
 	if p.gate.isShut() {
 		return errors.ErrGateShutdown
 	} else {
-		return p.gate.session.subscribe(kind, targets, channel)
+		return p.subscription(ctx, SubscriptionRequest{Kind: kind, Targets: targets, Channel: channel})
 	}
 }
 
@@ -274,7 +247,7 @@ func (p *provider) Unsubscribe(ctx context.Context, kind cluster.Session, target
 	if p.gate.isShut() {
 		return errors.ErrGateShutdown
 	} else {
-		return p.gate.session.unsubscribe(kind, targets, channel)
+		return p.subscription(ctx, SubscriptionRequest{Kind: kind, Targets: targets, Channel: channel, Unsubscribe: true})
 	}
 }
 

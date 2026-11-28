@@ -27,9 +27,10 @@ const sourceShardNum = 256
 // lock. The trailing padding fills the struct up to a 64-byte cache line so that adjacent shards
 // do not suffer from false sharing.
 type sourceShard struct {
-	rw      sync.RWMutex
-	sources map[int64]map[string]string
-	_       [32]byte
+	rw               sync.RWMutex
+	sources          map[int64]map[string]string
+	bindingsReleased bool
+	_                [31]byte
 }
 
 type NodeLinker struct {
@@ -252,13 +253,9 @@ func (l *NodeLinker) Deliver(ctx context.Context, args *DeliverArgs) error {
 	}
 }
 
-// Trigger triggers an event on every node subscribed to it.
-//
-// Events are triggered on nodes in parallel, so that dialing or a blocked write queue on one node
-// does not slow down delivery to the others. The call waits in the background for all nodes to
-// finish and releases the context derived by the errgroup to avoid a context leak. Failures on
-// individual nodes are logged at the error level rather than requiring the remaining nodes to
-// complete first.
+// Trigger 并发向订阅节点投递事件，等待各节点的本地发送尝试结束。
+// 成功入队不确认远端接收或处理；单节点错误记录日志，不阻止其他节点。
+// 返回前结束 errgroup 并释放派生 context，不在后台保留这一组投递任务。
 func (l *NodeLinker) Trigger(ctx context.Context, args *TriggerArgs) error {
 	event, err := l.dispatcher.FindEvent(int(args.Event))
 	if err != nil {
@@ -318,6 +315,7 @@ func (l *NodeLinker) doRPC(ctx context.Context, routeID int32, uid int64, fn fun
 		client    *node.Client
 		ep        *endpoint.Endpoint
 		continued bool
+		relocated bool
 		reply     any
 	)
 
@@ -347,7 +345,23 @@ func (l *NodeLinker) doRPC(ctx context.Context, routeID int32, uid int64, fn fun
 		}
 
 		if ep, err = route.FindEndpoint(nid); err != nil {
-			return nil, err
+			if l.opts.Kind != cluster.Gate || !route.Stateful() || relocated || !errors.Is(err, errors.ErrNotFoundEndpoint) {
+				return nil, err
+			}
+			// 尚未发送，条件失效旧缓存后只重新定位一次；不修改权威绑定。
+			relocated = true
+			l.doDeleteSource(uid, route.Group(), nid)
+			if nid, err = l.LocateNode(ctx, uid, route.Group()); err != nil {
+				return nil, err
+			}
+			// 定位期间成员名单可能更新，使用当前路由查找新宿主。
+			if route, err = l.dispatcher.FindRoute(routeID); err != nil {
+				return nil, err
+			}
+			if ep, err = route.FindEndpoint(nid); err != nil {
+				return nil, err
+			}
+			prev = nid
 		}
 
 		if client, err = l.builder.Build(ep.Address()); err != nil {
@@ -391,86 +405,68 @@ func (l *NodeLinker) doPackBuffer(message any, encrypt bool) ([]byte, error) {
 	return packBuffer(l.opts.Codec, l.opts.Encryptor, message, encrypt)
 }
 
-// doStoreSource stores the node source of the user.
-func (l *NodeLinker) doStoreSource(uid int64, name, nid string) {
-	sh := l.shard(uid)
-
-	wait, done := func() (bool, bool) {
+// ReleaseNodeBindings 释放本节点已有绑定的关闭等待，保留位置缓存和远端 Locator。
+// 每个分片只释放一次，后续定位通知仍更新缓存，但不再增减绑定等待。
+func (l *NodeLinker) ReleaseNodeBindings() {
+	for i := range l.shards {
+		sh := &l.shards[i]
 		sh.rw.Lock()
-		defer sh.rw.Unlock()
-
-		if sources, ok := sh.sources[uid]; ok {
-			if oldNID, ok := sources[name]; ok {
-				if oldNID == nid {
-					return false, false
-				} else {
-					sources[name] = nid
-
-					switch l.opts.ID {
-					case oldNID:
-						return false, true
-					case nid:
-						return true, false
-					default:
-						return false, false
+		if !sh.bindingsReleased {
+			sh.bindingsReleased = true
+			if l.opts.DoneHandler != nil {
+				for _, sources := range sh.sources {
+					for _, nid := range sources {
+						if nid == l.opts.ID {
+							l.opts.DoneHandler()
+						}
 					}
 				}
-			} else {
-				sources[name] = nid
-
-				return l.opts.ID == nid, false
 			}
-		} else {
-			sh.sources[uid] = map[string]string{name: nid}
-
-			return l.opts.ID == nid, false
 		}
-	}()
-
-	if wait && l.opts.WaitHandler != nil {
-		l.opts.WaitHandler()
-	}
-
-	if done && l.opts.DoneHandler != nil {
-		l.opts.DoneHandler()
+		sh.rw.Unlock()
 	}
 }
 
-// doDeleteSource removes the node source of the user.
+// doStoreSource 更新位置缓存；计数回调与缓存变更在同一分片锁内完成，避免释放越过登记。
+func (l *NodeLinker) doStoreSource(uid int64, name, nid string) {
+	sh := l.shard(uid)
+	sh.rw.Lock()
+	sources := sh.sources[uid]
+	if sources == nil {
+		sources = make(map[string]string)
+		sh.sources[uid] = sources
+	}
+	oldNID, existed := sources[name]
+	if !existed || oldNID != nid {
+		sources[name] = nid
+		if !sh.bindingsReleased {
+			if existed && oldNID == l.opts.ID && l.opts.DoneHandler != nil {
+				l.opts.DoneHandler()
+			}
+			if nid == l.opts.ID && l.opts.WaitHandler != nil {
+				l.opts.WaitHandler()
+			}
+		}
+	}
+	sh.rw.Unlock()
+}
+
+// doDeleteSource 条件删除位置缓存；释放后的迟到解绑不再扣减等待计数。
 func (l *NodeLinker) doDeleteSource(uid int64, name, nid string) {
 	sh := l.shard(uid)
-
-	done := func() bool {
-		sh.rw.Lock()
-		defer sh.rw.Unlock()
-
-		sources, ok := sh.sources[uid]
-		if !ok {
-			return false
-		}
-
-		oldNID, ok := sources[name]
-		if !ok {
-			return false
-		}
-
-		// ignore mismatched NID
-		if oldNID != nid {
-			return false
-		}
-
+	sh.rw.Lock()
+	sources := sh.sources[uid]
+	if oldNID, ok := sources[name]; ok && oldNID == nid {
 		if len(sources) == 1 {
 			delete(sh.sources, uid)
 		} else {
 			delete(sources, name)
 		}
-
-		return oldNID == l.opts.ID
-	}()
-
-	if done && l.opts.DoneHandler != nil {
-		l.opts.DoneHandler()
+		if !sh.bindingsReleased && oldNID == l.opts.ID && l.opts.DoneHandler != nil {
+			l.opts.DoneHandler()
+		}
 	}
+	sh.rw.Unlock()
 }
 
 // doLoadSource loads the node source of the user.

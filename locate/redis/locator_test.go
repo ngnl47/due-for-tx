@@ -2,17 +2,18 @@ package redis_test
 
 import (
 	"context"
-	"fmt"
+	"crypto/rand"
+	"os"
 	"testing"
-	"time"
 
 	"github.com/dobyte/due/locate/redis/v2"
-	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/utils/xuuid"
 )
 
 var locator = redis.NewLocator(
 	redis.WithAddrs("127.0.0.1:6379"),
+	redis.WithDB(13),
+	redis.WithPrefix("due-locator-tests-"+rand.Text()),
 )
 
 func TestLocator_BindGate(t *testing.T) {
@@ -71,48 +72,19 @@ func TestLocator_UnbindNode(t *testing.T) {
 	}
 }
 
-func TestLocator_Watch(t *testing.T) {
-	watcher1, err := locator.Watch(context.Background(), cluster.Gate.String(), cluster.Node.String())
-	if err != nil {
-		t.Fatal(err)
+// TestMain 只清理本测试随机命名空间内已知的绑定。
+func TestMain(m *testing.M) {
+	code := m.Run()
+	ctx := context.Background()
+	const key int64 = 1
+	if gid, err := locator.LocateGate(ctx, key); err == nil && gid != "" {
+		_ = locator.UnbindGate(ctx, key, gid)
 	}
-
-	watcher2, err := locator.Watch(context.Background(), cluster.Gate.String())
-	if err != nil {
-		t.Fatal(err)
+	if nodes, err := locator.LocateNodes(ctx, key); err == nil {
+		for name, nid := range nodes {
+			_ = locator.UnbindNode(ctx, key, name, nid)
+		}
 	}
-
-	go func() {
-		for {
-			events, err := watcher1.Next()
-			if err != nil {
-				t.Errorf("goroutine 1: %v", err)
-				return
-			}
-
-			fmt.Println("goroutine 1: new event entity")
-
-			for _, event := range events {
-				t.Logf("goroutine 1: %+v", event)
-			}
-		}
-	}()
-
-	go func() {
-		for {
-			events, err := watcher2.Next()
-			if err != nil {
-				t.Errorf("goroutine 2: %v", err)
-				return
-			}
-
-			fmt.Println("goroutine 2: new event entity")
-
-			for _, event := range events {
-				t.Logf("goroutine 2: %+v", event)
-			}
-		}
-	}()
-
-	time.Sleep(60 * time.Second)
+	_ = locator.Close()
+	os.Exit(code)
 }

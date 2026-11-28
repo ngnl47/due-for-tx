@@ -78,7 +78,7 @@ func (c *serverConn) Unbind() error {
 	}
 
 	c.uid.Store(0)
-	c.checkAuthorize(c.conn)
+	c.checkAuthorize()
 
 	c.rw.RUnlock()
 
@@ -242,7 +242,7 @@ func (c *serverConn) init(conn *websocket.Conn, remoteAddr net.Addr) bool {
 		// the authorization check and the connect hook only while it is still opened. Running them
 		// before the read loop keeps frames from being handled before the connect hook returns.
 		if c.State() == network.ConnOpened {
-			c.checkAuthorize(conn)
+			c.checkAuthorize()
 
 			if c.connMgr.server.connectHandler != nil {
 				c.connMgr.server.connectHandler(c)
@@ -282,12 +282,8 @@ func (c *serverConn) checkState() error {
 	}
 }
 
-// checkAuthorize performs the authorization check.
-//
-// It starts the authorization timeout timer and closes the connection when the timeout elapses
-// while no user ID has been bound. The timer callback compares both the connection ID and the
-// connection pointer so that a recycled connection is not closed by mistake.
-func (c *serverConn) checkAuthorize(conn *websocket.Conn) {
+// checkAuthorize 在授权超时后按 CID 关闭仍未绑定的原连接。
+func (c *serverConn) checkAuthorize() {
 	if c.connMgr.server.opts.authorizeTimeout > 0 {
 		id := c.id
 
@@ -296,7 +292,7 @@ func (c *serverConn) checkAuthorize(conn *websocket.Conn) {
 				return
 			}
 
-			c.recycleClose(conn, id)
+			_ = c.CloseIf(id)
 		})); timer != nil {
 			timer.Stop()
 		}
@@ -413,22 +409,6 @@ func (c *serverConn) doClose(force ...bool) error {
 	return err
 }
 
-// recycleClose forcibly closes the connection when it is still the given connection.
-//
-// The read and write goroutines close the connection asynchronously through the task pool on their
-// error paths. By the time the closure runs the connection object may have been recycled and the
-// address of the WS connection may have been reused by the runtime, so both the connection ID and
-// the WS connection pointer must match to avoid closing a new connection by mistake.
-func (c *serverConn) recycleClose(conn *websocket.Conn, id int64) {
-	c.rw.RLock()
-	match := c.id == id && c.conn == conn
-	c.rw.RUnlock()
-
-	if match {
-		c.forceClose()
-	}
-}
-
 // read reads messages.
 //
 // It keeps reading messages, updates the heartbeat time, detects empty and heartbeat packets and
@@ -448,7 +428,7 @@ func (c *serverConn) read(conn *websocket.Conn) {
 				}
 			}
 
-			taskpool.Add(func() { c.recycleClose(conn, id) })
+			taskpool.Add(func() { _ = c.CloseIf(id) })
 			return
 		}
 
@@ -459,7 +439,7 @@ func (c *serverConn) read(conn *websocket.Conn) {
 
 		frameType, heartbeatTime, buf, err := packet.Read(r)
 		if err != nil {
-			taskpool.Add(func() { c.recycleClose(conn, id) })
+			taskpool.Add(func() { _ = c.CloseIf(id) })
 			return
 		}
 
@@ -581,7 +561,7 @@ func (c *serverConn) doWrite(conn *websocket.Conn, buf buffer.Buffer) {
 
 				id := c.id
 
-				taskpool.Add(func() { c.recycleClose(conn, id) })
+				taskpool.Add(func() { _ = c.CloseIf(id) })
 			}
 		}
 	}
@@ -600,7 +580,7 @@ func (c *serverConn) doHandleHeartbeat(conn *websocket.Conn, t time.Time) bool {
 
 		id := c.id
 
-		taskpool.Add(func() { c.recycleClose(conn, id) })
+		taskpool.Add(func() { _ = c.CloseIf(id) })
 
 		return false
 	} else {

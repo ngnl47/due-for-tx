@@ -390,6 +390,7 @@ type locateWatchStep struct {
 type locateWatcherStub struct {
 	steps chan locateWatchStep
 	once  sync.Once
+	done  chan struct{}
 }
 
 // Next returns the next batch of user location events.
@@ -403,7 +404,12 @@ func (w *locateWatcherStub) Next() ([]*locate.Event, error) {
 
 // Stop stops watching.
 func (w *locateWatcherStub) Stop() error {
-	w.once.Do(func() { close(w.steps) })
+	w.once.Do(func() {
+		close(w.steps)
+		if w.done != nil {
+			close(w.done)
+		}
+	})
 	return nil
 }
 

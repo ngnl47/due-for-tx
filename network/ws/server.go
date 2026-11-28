@@ -30,6 +30,7 @@ type Server interface {
 type server struct {
 	opts              *serverOptions            // Options
 	mu                sync.Mutex                // Lock
+	httpServer        *http.Server              // 回收尚未完成升级的 HTTP 连接
 	listener          net.Listener              // Listener
 	connMgr           *serverConnMgr            // Connection manager
 	startHandler      network.StartHandler      // Handler invoked when the server starts
@@ -93,7 +94,8 @@ func (s *server) Start() error {
 
 	ln := s.listener
 
-	go s.serve(ln)
+	s.httpServer = &http.Server{Handler: s.upgradeMux()}
+	go s.serve(ln, s.httpServer)
 
 	s.mu.Unlock()
 
@@ -123,6 +125,8 @@ func (s *server) stop(ln net.Listener) error {
 	}
 
 	_ = s.listener.Close()
+	_ = s.httpServer.Close()
+	s.httpServer = nil
 	s.listener = nil
 	s.mu.Unlock()
 
@@ -165,14 +169,9 @@ func (s *server) init() error {
 	return nil
 }
 
-// serve starts the server.
-//
-// It registers the WebSocket upgrade handler and serves over HTTP or HTTPS according to the
-// options. After an upgrade request is validated against the method, the upgrade header and the
-// custom upgrade handler, it allocates a connection and closes it when allocation fails.
-func (s *server) serve(ln net.Listener) {
+// upgradeMux 创建此轮监听所使用的升级入口。
+func (s *server) upgradeMux() http.Handler {
 	var (
-		err      error
 		mux      = http.NewServeMux()
 		upgrader = websocket.Upgrader{
 			ReadBufferSize:    s.opts.readBufferSize,
@@ -222,12 +221,18 @@ func (s *server) serve(ln net.Listener) {
 		}
 	})
 
+	return mux
+}
+
+func (s *server) serve(ln net.Listener, httpServer *http.Server) {
+	var err error
+
 	if s.opts.certFile != "" && s.opts.keyFile != "" {
-		err = http.ServeTLS(ln, mux, s.opts.certFile, s.opts.keyFile)
+		err = httpServer.ServeTLS(ln, s.opts.certFile, s.opts.keyFile)
 	} else {
-		err = http.Serve(ln, mux)
+		err = httpServer.Serve(ln)
 	}
-	if err != nil && !errors.Is(err, net.ErrClosed) {
+	if err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, http.ErrServerClosed) {
 		log.Errorf("websocket server shutdown, err: %v", err)
 	}
 

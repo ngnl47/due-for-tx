@@ -75,6 +75,7 @@ type gateServer struct {
 	addr string
 
 	started     atomic.Bool
+	startErr    error
 	stopErr     error
 	connect     network.ConnectHandler
 	disconnect  network.DisconnectHandler
@@ -85,8 +86,14 @@ type gateServer struct {
 	onHeartbeat network.HeartbeatHandler
 }
 
-func (s *gateServer) Addr() string     { return s.addr }
-func (s *gateServer) Start() error     { s.started.Store(true); return nil }
+func (s *gateServer) Addr() string { return s.addr }
+func (s *gateServer) Start() error {
+	if s.startErr != nil {
+		return s.startErr
+	}
+	s.started.Store(true)
+	return nil
+}
 func (s *gateServer) Protocol() string { return "test" }
 func (s *gateServer) Stop() error {
 	s.started.Store(false)
@@ -772,12 +779,20 @@ func TestGateHandleConnectRejected(t *testing.T) {
 	f := newGateFixture(t)
 	f.gate.Init()
 
-	conn := newGateConn(1002, 0)
+	conn := newRecycledConn(1002)
 	f.gate.handleConnect(conn)
 
 	// The rejection close is deferred to another goroutine because the connect callback runs inside
 	// the transport read loop, and a transport's Close waits for that loop to exit.
 	waitForCondition(t, time.Second, conn.closed.Load, "conn must be closed when the gate is shut")
+	select {
+	case cid := <-conn.closeIDs:
+		if cid != 1002 {
+			t.Fatalf("关闭了错误的 CID: %d", cid)
+		}
+	default:
+		t.Fatal("拒绝接入时未限定物理 CID")
+	}
 	if ok, _ := f.gate.session.has(cluster.Conn, conn.ID()); ok {
 		t.Fatal("conn must not be registered when the gate is shut")
 	}

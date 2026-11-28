@@ -2,6 +2,7 @@ package server
 
 import (
 	"net"
+	"strconv"
 
 	"github.com/dobyte/due/v2/core/endpoint"
 	xnet "github.com/dobyte/due/v2/core/net"
@@ -19,6 +20,7 @@ type Server struct {
 	exposeAddr string
 	endpoint   *endpoint.Endpoint
 	server     *grpc.Server
+	listener   net.Listener
 }
 
 // Options holds the server options.
@@ -32,10 +34,9 @@ type Options struct {
 
 // NewServer returns a new microservice server.
 //
-// It parses the listen and expose addresses, and enables the TLS certificate and the unified
-// recovery interceptor as needed.
+// 解析地址和 TLS 后建立监听，返回时端口已保留；即使未调用 Start，也必须调用 Stop。
 func NewServer(opts *Options) (*Server, error) {
-	listenAddr, exposeAddr, err := xnet.ParseAddr(opts.Addr)
+	listenAddr, exposeAddr, err := xnet.ParseListenAddr(opts.Addr, opts.Expose)
 	if err != nil {
 		return nil, err
 	}
@@ -53,11 +54,15 @@ func NewServer(opts *Options) (*Server, error) {
 		isSecure = true
 	}
 
-	s := &Server{}
-	s.listenAddr = listenAddr
-	s.exposeAddr = exposeAddr
-	s.server = grpc.NewServer(serverOpts...)
-	s.endpoint = endpoint.NewEndpoint(scheme, exposeAddr, isSecure)
+	// Node 在异步 Start 后即登记端点；这里保留真实监听，确保端口不会被抢占。
+	listener, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return nil, err
+	}
+	host, _, _ := net.SplitHostPort(exposeAddr)
+	exposeAddr = net.JoinHostPort(host, strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
+	s := &Server{listenAddr: listener.Addr().String(), exposeAddr: exposeAddr, listener: listener,
+		server: grpc.NewServer(serverOpts...), endpoint: endpoint.NewEndpoint(scheme, exposeAddr, isSecure)}
 
 	return s, nil
 }
@@ -79,25 +84,20 @@ func (s *Server) Endpoint() *endpoint.Endpoint {
 
 // Start starts the server.
 //
-// It resolves the listening address and starts the gRPC service.
+// 使用已绑定的监听器进入 gRPC 服务循环。
 func (s *Server) Start() error {
-	addr, err := net.ResolveTCPAddr("tcp", s.listenAddr)
-	if err != nil {
-		return err
-	}
-
-	listener, err := net.Listen(addr.Network(), addr.String())
-	if err != nil {
-		return err
-	}
-
-	return s.server.Serve(listener)
+	return s.server.Serve(s.listener)
 }
 
 // Stop stops the server.
 func (s *Server) Stop() error {
 	s.server.GracefulStop()
-	return nil
+	// 尚未进入 Serve 时 GracefulStop 不接管 listener，仍需释放构造时的监听。
+	err := s.listener.Close()
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
 }
 
 // RegisterService registers a service.

@@ -22,6 +22,16 @@ const (
 // as is: 0.0.0.0 keeps an IPv4-only socket, [::] keeps an IPv6 wildcard socket and an empty host
 // keeps the system default, which is dual-stack on most platforms.
 func ParseAddr(addr string, expose ...bool) (string, string, error) {
+	return parseAddr(addr, true, expose...)
+}
+
+// ParseListenAddr 解析监听与公布 host，保留端口 0，由正式监听器原子分配端口。
+// 调用方在监听成功后，必须用实际端口补齐公布地址再注册服务。
+func ParseListenAddr(addr string, expose ...bool) (string, string, error) {
+	return parseAddr(addr, false, expose...)
+}
+
+func parseAddr(addr string, allocate bool, expose ...bool) (string, string, error) {
 	var (
 		err        error
 		host       string
@@ -35,7 +45,10 @@ func ParseAddr(addr string, expose ...bool) (string, string, error) {
 		}
 	}
 
-	if port == "" || port == "0" {
+	if port == "" {
+		port = "0"
+	}
+	if port == "0" && allocate {
 		if p, err := AssignRandPort(host); err != nil {
 			return "", "", err
 		} else {

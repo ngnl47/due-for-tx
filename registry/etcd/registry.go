@@ -93,14 +93,14 @@ func (r *Registry) doBuildRegistrar(insID string) *registrar {
 	return reg
 }
 
-// Deregister deregisters a service instance.
+// Deregister 注销本地登记的实例。删除成员键与撤销租约均未确认时返回错误。
 func (r *Registry) Deregister(ctx context.Context, ins *registry.ServiceInstance) error {
 	if r.err != nil {
 		return r.err
 	}
 
 	if v, ok := r.registrars.Load(makeInsID(ins)); ok {
-		return v.(*registrar).deregister(ctx, ins)
+		return v.(*registrar).stop(ctx, ins)
 	}
 
 	return nil
@@ -193,7 +193,7 @@ func (r *Registry) Close() error {
 	r.cancel()
 
 	r.registrars.Range(func(key, value any) bool {
-		value.(*registrar).stop()
+		value.(*registrar).stop(context.Background(), nil)
 		return true
 	})
 

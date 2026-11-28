@@ -1184,7 +1184,7 @@ func TestGateLinkerWatchUserLocate(t *testing.T) {
 	})
 
 	t.Run("events", func(t *testing.T) {
-		watcher := &locateWatcherStub{steps: make(chan locateWatchStep, 6)}
+		watcher := &locateWatcherStub{steps: make(chan locateWatchStep, 8), done: make(chan struct{})}
 		watcher.steps <- locateWatchStep{err: errors.ErrUnknownError}
 		watcher.steps <- locateWatchStep{events: []*locate.Event{{UID: 1, Type: locate.BindGate, InsID: "gate-1"}}}
 		watcher.steps <- locateWatchStep{events: []*locate.Event{{UID: 3, Type: locate.BindGate, InsID: "gate-3"}}}
@@ -1199,6 +1199,11 @@ func TestGateLinkerWatchUserLocate(t *testing.T) {
 
 		linker := NewGateLinker(context.Background(), opts)
 		linker.WatchUserLocate()
+		select {
+		case <-watcher.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("位置观察未退出")
+		}
 
 		if !waitFor(t, 2*time.Second, func() bool {
 			gid, ok := linker.sources.Load(int64(3))

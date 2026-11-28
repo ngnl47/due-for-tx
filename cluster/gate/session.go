@@ -517,85 +517,78 @@ func (s *session) push(kind cluster.Session, target int64, disconnect bool, buf 
 // the push. It returns the number of sessions the message was pushed to, or
 // [errors.ErrInvalidSessionKind] for an unknown kind.
 func (s *session) multicast(kind cluster.Session, targets []int64, disconnect bool, buf buffer.Buffer) (int64, error) {
-	if len(targets) == 0 {
-		buf.Release()
-		return 0, nil
-	}
-
-	switch kind {
-	case cluster.Conn, cluster.User:
-	default:
-		buf.Release()
-		return 0, errors.ErrInvalidSessionKind
-	}
-
-	conns := make([]network.Conn, 0, len(targets))
-
-	for _, target := range targets {
-		if conn, err := s.conn(kind, target); err == nil {
-			conns = append(conns, conn)
-		}
-	}
-
-	if len(conns) == 0 {
-		buf.Release()
-		return 0, nil
-	}
-
-	return s.doBatchPush(disconnect, buf, len(conns), conns)
+	return s.nativeBatch(BatchPushRequest{Operation: BatchMulticast, Kind: kind, Targets: targets, Disconnect: disconnect}, buf)
 }
 
-// broadcast pushes buf to every session of the given kind asynchronously. When disconnect is true,
-// each connection is closed after the push. It returns the number of sessions the message was
-// pushed to, or [errors.ErrInvalidSessionKind] for an unknown kind.
+// broadcast 向指定类型的原生物理收件人发送，不包含应用持有的短断 SID。
 func (s *session) broadcast(kind cluster.Session, disconnect bool, buf buffer.Buffer) (int64, error) {
-	var (
-		total  int
-		conns  [][]network.Conn
-		shards []sessionShard
-	)
-
-	switch kind {
-	case cluster.Conn:
-		shards = s.conns[:]
-	case cluster.User:
-		shards = s.users[:]
-	default:
-		buf.Release()
-		return 0, errors.ErrInvalidSessionKind
-	}
-
-	conns = make([][]network.Conn, len(shards))
-	for i := range shards {
-		shards[i].rw.RLock()
-		total += len(shards[i].conns)
-		conns[i] = make([]network.Conn, 0, len(shards[i].conns))
-		for _, conn := range shards[i].conns {
-			conns[i] = append(conns[i], conn)
-		}
-		shards[i].rw.RUnlock()
-	}
-
-	return s.doBatchPush(disconnect, buf, total, conns[:]...)
+	return s.nativeBatch(BatchPushRequest{Operation: BatchBroadcast, Kind: kind, Disconnect: disconnect}, buf)
 }
 
-// publish pushes buf to every session subscribed to channel asynchronously. When disconnect is
-// true, each connection is closed after the push. It returns the number of sessions the message was
-// pushed to.
+// publish 复用原生频道快照；逻辑会话频道由 provider 的可选委托补充。
 func (s *session) publish(channel string, disconnect bool, buf buffer.Buffer) (int64, error) {
-	subscribers := s.loadChannel(channel)
-	if subscribers == nil {
-		buf.Release()
-		return 0, nil
-	}
+	return s.nativeBatch(BatchPushRequest{Operation: BatchPublish, Channel: channel, Disconnect: disconnect}, buf)
+}
 
-	conns := subscribers.subscribers()
-	if len(conns) == 0 {
+func (s *session) nativeBatch(r BatchPushRequest, buf buffer.Buffer) (int64, error) {
+	groups, err := s.batchConnections(r)
+	if err != nil {
 		buf.Release()
-		return 0, nil
+		return 0, err
 	}
+	total := 0
+	for _, group := range groups {
+		total += len(group)
+	}
+	return s.doBatchPush(r.Disconnect, buf, total, groups...)
+}
 
-	return s.doBatchPush(disconnect, buf, len(conns), conns)
+// batchConnections 复用原生选择规则；频道快照只读，不在委托中过滤或修改原切片。
+func (s *session) batchConnections(r BatchPushRequest) ([][]network.Conn, error) {
+	switch r.Operation {
+	case BatchPublish:
+		subscribers := s.loadChannel(r.Channel)
+		if subscribers == nil {
+			return nil, nil
+		}
+		return [][]network.Conn{subscribers.subscribers()}, nil
+	case BatchMulticast:
+		if len(r.Targets) == 0 {
+			return nil, nil
+		}
+		if r.Kind != cluster.Conn && r.Kind != cluster.User {
+			return nil, errors.ErrInvalidSessionKind
+		}
+		conns := make([]network.Conn, 0, len(r.Targets))
+		for _, target := range r.Targets {
+			if conn, err := s.conn(r.Kind, target); err == nil {
+				conns = append(conns, conn)
+			}
+		}
+		return [][]network.Conn{conns}, nil
+	case BatchBroadcast:
+		var shards []sessionShard
+		switch r.Kind {
+		case cluster.Conn:
+			shards = s.conns[:]
+		case cluster.User:
+			shards = s.users[:]
+		default:
+			return nil, errors.ErrInvalidSessionKind
+		}
+		conns := make([][]network.Conn, len(shards))
+		for i := range shards {
+			shards[i].rw.RLock()
+			conns[i] = make([]network.Conn, 0, len(shards[i].conns))
+			for _, conn := range shards[i].conns {
+				conns[i] = append(conns[i], conn)
+			}
+			shards[i].rw.RUnlock()
+		}
+		return conns, nil
+	default:
+		return nil, errors.ErrInvalidArgument
+	}
 }
 
 // subscribe subscribes the sessions in targets to channel. The kind selects whether each target is

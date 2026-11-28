@@ -3,6 +3,7 @@ package drpc
 import (
 	"context"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,7 +39,7 @@ type Server struct {
 
 // NewServer creates a server with the given options.
 func NewServer(opts *ServerOptions) (*Server, error) {
-	listenAddr, exposeAddr, err := xnet.ParseAddr(opts.Addr, opts.Expose)
+	listenAddr, exposeAddr, err := xnet.ParseListenAddr(opts.Addr, opts.Expose)
 	if err != nil {
 		return nil, err
 	}
@@ -178,6 +179,12 @@ func (s *Server) init() error {
 		return err
 	}
 
+	// 正式监听成功后才公布端口，避免临时探测释放后被另一实例抢占。
+	host, _, _ := net.SplitHostPort(s.exposeAddr)
+	port := strconv.Itoa(s.listener.Addr().(*net.TCPAddr).Port)
+	s.listenAddr = s.listener.Addr().String()
+	s.exposeAddr = net.JoinHostPort(host, port)
+	s.endpoint = endpoint.NewEndpoint(scheme, s.exposeAddr, false)
 	s.ticker = time.NewTicker(heartbeatInterval)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 

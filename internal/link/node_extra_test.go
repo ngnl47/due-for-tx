@@ -995,7 +995,7 @@ func TestNodeLinkerWatchUserLocate(t *testing.T) {
 	})
 
 	t.Run("events", func(t *testing.T) {
-		watcher := &locateWatcherStub{steps: make(chan locateWatchStep, 6)}
+		watcher := &locateWatcherStub{steps: make(chan locateWatchStep, 8), done: make(chan struct{})}
 		watcher.steps <- locateWatchStep{err: errors.ErrUnknownError}
 		watcher.steps <- locateWatchStep{events: []*locate.Event{{UID: 1, Type: locate.BindNode, InsName: "grp", InsID: "node-1"}}}
 		watcher.steps <- locateWatchStep{events: []*locate.Event{{UID: 3, Type: locate.BindNode, InsName: "grp", InsID: "node-3"}}}
@@ -1010,6 +1010,11 @@ func TestNodeLinkerWatchUserLocate(t *testing.T) {
 
 		linker := NewNodeLinker(context.Background(), opts)
 		linker.WatchUserLocate()
+		select {
+		case <-watcher.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("位置观察未退出")
+		}
 
 		if !waitFor(t, 2*time.Second, func() bool {
 			nid, ok := linker.doLoadSource(3, "grp")
@@ -1033,10 +1038,11 @@ func TestNodeLinkerWatchUserLocate(t *testing.T) {
 
 // TestNodeLinkerWatchClusterInstance verifies the cluster instance watcher dispatcher refresh.
 func TestNodeLinkerWatchClusterInstance(t *testing.T) {
-	watcher := &registryWatcherStub{steps: make(chan registryWatchStep, 4)}
+	watcher := &registryWatcherStub{steps: make(chan registryWatchStep, 5)}
 	watcher.steps <- registryWatchStep{err: errors.ErrUnknownError}
 	watcher.steps <- registryWatchStep{services: []*registry.ServiceInstance{nodeService("node-1", "127.0.0.1:1")}}
 	watcher.steps <- registryWatchStep{services: []*registry.ServiceInstance{nodeService("node-2", "127.0.0.1:2")}}
+	watcher.steps <- registryWatchStep{services: []*registry.ServiceInstance{nodeService("node-2", "127.0.0.1:3")}}
 	watcher.steps <- registryWatchStep{err: context.Canceled}
 
 	opts := baseLinkOptions()
@@ -1050,6 +1056,14 @@ func TestNodeLinkerWatchClusterInstance(t *testing.T) {
 	if !waitFor(t, 2*time.Second, func() bool { return linker.HasNode("node-2") }) {
 		t.Fatalf("expect node-2 to be registered")
 	}
+	// 同 NID 重新登记端点也应替换；不保留旧 Sender 的另一份目录。
+	if !waitFor(t, 2*time.Second, func() bool {
+		ep, err := linker.dispatcher.FindEndpoint("node-2")
+		return err == nil && ep.Address() == "127.0.0.1:3"
+	}) {
+		t.Fatal("同 NID 的新端点未生效")
+	}
+
 	if linker.HasNode("node-1") {
 		t.Errorf("expect node-1 to be replaced by the newest service list")
 	}

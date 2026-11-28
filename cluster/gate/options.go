@@ -91,6 +91,11 @@ type linkerOptions struct {
 
 // options are the gate options.
 type options struct {
+	// 可选的本地逻辑会话委托；缺省保留原生物理连接路径。
+	pushHandler         PushHandler
+	batchPushHandler    BatchPushHandler
+	subscriptionHandler SubscriptionHandler
+
 	ctx      context.Context   // context
 	id       string            // instance ID
 	name     string            // instance name

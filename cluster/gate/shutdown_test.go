@@ -30,12 +30,18 @@ type disconnectRecord struct {
 
 // disconnectNode records teardown notifications received over the actual internal link.
 type disconnectNode struct {
-	events chan disconnectRecord
+	events   chan disconnectRecord
+	resume   <-chan struct{}
+	finished chan struct{}
 }
 
 func (p *disconnectNode) Trigger(_ context.Context, _ string, cid, uid int64, event cluster.Event) error {
 	if event == cluster.Disconnect {
 		p.events <- disconnectRecord{cid: cid, uid: uid}
+		if p.resume != nil {
+			<-p.resume
+			close(p.finished)
+		}
 	}
 	return nil
 }
@@ -72,8 +78,9 @@ func (w *disconnectWatcher) Next() ([]*registry.ServiceInstance, error) {
 
 func (*disconnectWatcher) Stop() error { return nil }
 
-func TestGateDestroyWaitsForDisconnectCleanup(t *testing.T) {
-	recorder := &disconnectNode{events: make(chan disconnectRecord, 1)}
+// 真实内部连接只用于验证原生事件链路，不增加远端确认协议。
+func newDisconnectGate(t *testing.T, recorder *disconnectNode) (*gateFixture, context.Context) {
+	t.Helper()
 	server, err := nodetransport.NewServer(recorder, &nodetransport.ServerOptions{Addr: "127.0.0.1:0"})
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +99,7 @@ func TestGateDestroyWaitsForDisconnectCleanup(t *testing.T) {
 	g.proxy = newProxy(g)
 	g.proxy.nodeLinker.WatchClusterInstance()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	for !g.proxy.nodeLinker.HasNode("disconnect-node") {
 		select {
 		case <-ctx.Done():
@@ -100,6 +107,14 @@ func TestGateDestroyWaitsForDisconnectCleanup(t *testing.T) {
 		case <-time.After(time.Millisecond):
 		}
 	}
+	return f, ctx
+}
+
+// Destroy 必须等本地断链回调、定位清理和事件入队完成，不承诺远端事件必达。
+func TestGateDestroyWaitsForLocalDisconnectCleanup(t *testing.T) {
+	recorder := &disconnectNode{events: make(chan disconnectRecord, 1)}
+	f, ctx := newDisconnectGate(t, recorder)
+	g := f.gate
 	g.state.Store(int32(cluster.Work))
 	conn := &securityConn{id: 1}
 	g.handleConnect(conn)
@@ -151,13 +166,54 @@ func TestGateDestroyWaitsForDisconnectCleanup(t *testing.T) {
 	if gid, _ := f.locator.LocateGate(ctx, 100); gid != "" {
 		t.Fatalf("Destroy left a stale location: %q", gid)
 	}
+}
+
+// 保持连接存活时确认事件确实发往 Node；远端处理尚未完成也不阻止 Gate 收尾。
+func TestGateCloseDoesNotWaitForRemoteDisconnectHandler(t *testing.T) {
+	resume := make(chan struct{})
+	recorder := &disconnectNode{events: make(chan disconnectRecord, 1), resume: resume, finished: make(chan struct{})}
+	f, ctx := newDisconnectGate(t, recorder)
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(resume) }) })
+	g := f.gate
+	g.state.Store(int32(cluster.Work))
+	conn := &securityConn{id: 1}
+	g.handleConnect(conn)
+	if err := g.session.bind(1, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.locator.BindGate(ctx, 100, g.opts.id); err != nil {
+		t.Fatal(err)
+	}
+	g.handleDisconnect(conn)
 	select {
 	case event := <-recorder.events:
 		if event.cid != 1 || event.uid != 100 {
-			t.Fatalf("unexpected disconnect: %+v", event)
+			t.Fatalf("断线身份错误: %+v", event)
 		}
 	case <-ctx.Done():
-		t.Fatal("node did not receive Disconnect during Destroy")
+		t.Fatal("保持链路存活时未收到 Disconnect")
+	}
+	done := make(chan struct{})
+	go func() { g.Close(); g.Destroy(); close(done) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("Gate 关闭等待了远端事件处理")
+	}
+	select {
+	case <-recorder.finished:
+		t.Fatal("控制闸门尚未打开，远端不应已完成")
+	default:
+	}
+	if gid, _ := f.locator.LocateGate(ctx, 100); gid != "" {
+		t.Fatalf("关闭后仍有本地待清理归属: %s", gid)
+	}
+	release.Do(func() { close(resume) })
+	select {
+	case <-recorder.finished:
+	case <-ctx.Done():
+		t.Fatal("释放后远端测试 Handler 未退出")
 	}
 }
 

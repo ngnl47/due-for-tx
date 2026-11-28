@@ -191,7 +191,14 @@ func (wm *watcherMgr) subscribe() (*redis.PubSub, error) {
 // It keeps receiving and broadcasting publish/subscribe messages, and reconnects with backoff and
 // resubscribes when the connection fails.
 func (wm *watcherMgr) watch(sub *redis.PubSub) {
+	// Receive 的阻塞读取不会仅因 context 取消而退出；关闭当前订阅解除等待。
+	// 每个订阅独立捕获，重连后不能让旧回调关闭新订阅。
+	closeOnCancel := func(current *redis.PubSub) func() bool {
+		return context.AfterFunc(wm.ctx, func() { _ = current.Close() })
+	}
+	stopClose := closeOnCancel(sub)
 	defer func() {
+		stopClose()
 		if sub != nil {
 			_ = sub.Close()
 		}
@@ -208,11 +215,13 @@ func (wm *watcherMgr) watch(sub *redis.PubSub) {
 				log.Errorf("receive pubsub message failed: %v", err)
 			}
 
+			stopClose()
 			var ok bool
 			if sub, ok = wm.resubscribe(sub); !ok {
 				wm.shutdown()
 				return
 			}
+			stopClose = closeOnCancel(sub)
 			continue
 		}
 

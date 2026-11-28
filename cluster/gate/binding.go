@@ -2,38 +2,56 @@ package gate
 
 import "sync"
 
-// bindingShardNum is the number of shards used to serialize binding operations (a power of two so
-// that the shard is selected with a bit operation).
 const bindingShardNum = 256
 
-// bindingLock is one shard of the binding locks.
-//
-// Binding operations are sharded by the low bits of the ID to dilute lock contention; the struct is
-// padded to a 64-byte cache line to avoid false sharing between adjacent shards. The containing
-// array must start on a cache line boundary, so Gate keeps the binding lock arrays at the beginning
-// of its struct.
+// bindingShard 只保护锁条目的取得和回收；不在该锁内执行远端 I/O。
+type bindingShard struct {
+	mu      sync.Mutex
+	entries map[int64]*bindingLock
+	_       [48]byte
+}
+
+// bindingLock 串行化一个 ID 的控制操作；refs 由 shard.mu 保护，retained 由 mu 保护。
+// 不同 UID 即便落在同一分片，也不会在等待 Locator 时互相阻塞。
 type bindingLock struct {
-	mu sync.Mutex
-	_  [56]byte
+	mu       sync.Mutex
+	refs     int
+	retained int
+	shard    *bindingShard
+	id       int64
+	_        [24]byte
 }
 
-// bindingLocks serializes the binding operations of an ID.
-//
-// Operations on IDs that select different shards proceed in parallel, and no entry is allocated or
-// retained per operation.
+// bindingLocks 按 ID 取得控制锁；无进行中操作且无保留资格时回收条目。
+// 只用于接入/解绑，不参与逐帧收发。
 type bindingLocks struct {
-	locks [bindingShardNum]bindingLock
+	locks [bindingShardNum]bindingShard
 }
 
-// lock acquires the shard that owns id.
 func (l *bindingLocks) lock(id int64) *bindingLock {
-	lock := &l.locks[uint64(id)&(bindingShardNum-1)]
-	lock.mu.Lock()
-
-	return lock
+	shard := &l.locks[uint64(id)&(bindingShardNum-1)]
+	shard.mu.Lock()
+	if shard.entries == nil {
+		shard.entries = make(map[int64]*bindingLock)
+	}
+	entry := shard.entries[id]
+	if entry == nil {
+		entry = &bindingLock{shard: shard, id: id}
+		shard.entries[id] = entry
+	}
+	entry.refs++
+	shard.mu.Unlock()
+	entry.mu.Lock()
+	return entry
 }
 
-// unlock releases the shard.
 func (l *bindingLock) unlock() {
 	l.mu.Unlock()
+	l.shard.mu.Lock()
+	l.refs--
+	// refs 为零时没有持有或等待 mu 的调用，才可检查资格并移除条目。
+	if l.refs == 0 && l.retained == 0 {
+		delete(l.shard.entries, l.id)
+	}
+	l.shard.mu.Unlock()
 }

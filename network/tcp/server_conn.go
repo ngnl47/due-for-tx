@@ -79,7 +79,7 @@ func (c *serverConn) Unbind() error {
 	}
 
 	c.uid.Store(0)
-	c.checkAuthorize(c.conn)
+	c.checkAuthorize()
 
 	c.rw.RUnlock()
 
@@ -231,7 +231,7 @@ func (c *serverConn) init(conn net.Conn) bool {
 		// the authorization check and the connect hook only while it is still opened. Running them
 		// before the read loop keeps frames from being handled before the connect hook returns.
 		if c.State() == network.ConnOpened {
-			c.checkAuthorize(conn)
+			c.checkAuthorize()
 
 			if c.connMgr.server.connectHandler != nil {
 				c.connMgr.server.connectHandler(c)
@@ -272,12 +272,8 @@ func (c *serverConn) checkState() error {
 	}
 }
 
-// checkAuthorize performs the authorization check.
-//
-// It starts the authorization timeout timer and closes the connection when the timeout elapses
-// while no user ID has been bound. The timer callback compares both the connection ID and the
-// connection pointer so that a recycled connection is not closed by mistake.
-func (c *serverConn) checkAuthorize(conn net.Conn) {
+// checkAuthorize 在授权超时后按 CID 关闭仍未绑定的原连接。
+func (c *serverConn) checkAuthorize() {
 	if c.connMgr.server.opts.authorizeTimeout > 0 {
 		id := c.id
 
@@ -286,7 +282,7 @@ func (c *serverConn) checkAuthorize(conn net.Conn) {
 				return
 			}
 
-			c.recycleClose(conn, id)
+			_ = c.CloseIf(id)
 		})); timer != nil {
 			timer.Stop()
 		}
@@ -360,22 +356,6 @@ func (c *serverConn) forceClose() error {
 	return c.doClose(true)
 }
 
-// recycleClose forcibly closes the connection when it is still the given connection.
-//
-// The read and write goroutines close the connection asynchronously through the task pool on their
-// error paths. By the time the closure runs the connection object may have been recycled and the
-// address of the TCP connection may have been reused by the runtime, so both the connection ID and
-// the TCP connection pointer must match to avoid closing a new connection by mistake.
-func (c *serverConn) recycleClose(conn net.Conn, id int64) {
-	c.rw.RLock()
-	match := c.id == id && c.conn == conn
-	c.rw.RUnlock()
-
-	if match {
-		c.forceClose()
-	}
-}
-
 // doClose performs the close.
 //
 // It closes the write queue, waits for the read and write goroutines to exit, closes the TCP
@@ -436,7 +416,7 @@ func (c *serverConn) read(conn net.Conn) {
 	for {
 		frameType, heartbeatTime, buf, err := packet.Read(reader)
 		if err != nil {
-			taskpool.Add(func() { c.recycleClose(conn, id) })
+			taskpool.Add(func() { _ = c.CloseIf(id) })
 			return
 		}
 
@@ -596,7 +576,7 @@ OVER:
 
 				id := c.id
 
-				taskpool.Add(func() { c.recycleClose(conn, id) })
+				taskpool.Add(func() { _ = c.CloseIf(id) })
 			}
 		}
 	}
@@ -625,7 +605,7 @@ func (c *serverConn) doHandleHeartbeat(conn net.Conn, t time.Time) bool {
 
 		id := c.id
 
-		taskpool.Add(func() { c.recycleClose(conn, id) })
+		taskpool.Add(func() { _ = c.CloseIf(id) })
 
 		return false
 	} else {

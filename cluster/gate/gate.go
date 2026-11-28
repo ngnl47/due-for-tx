@@ -76,6 +76,17 @@ func (g *Gate) Name() string {
 	return g.opts.name
 }
 
+// Disconnect 按 CID 优雅关闭本 Gate 的物理连接，不经过 Node 或远端 RPC。
+// 关闭等待发送队列排空（或关闭期限到达）、网络退出及同步断开回调；连接不存在或关闭失败返回原生错误。
+// 不确认客户端已收到消息，也不等待异步位置清理或远端业务退出通知完成。
+// 从连接的 Connect、Receive 等读取回调中调用时，须由调用方异步执行并管理任务生命周期。
+func (g *Gate) Disconnect(cid int64) error {
+	if g.isShut() {
+		return errors.ErrGateShutdown
+	}
+	return g.session.close(cluster.Conn, cid)
+}
+
 // Init initializes the component.
 //
 // It validates whether the instance ID and the required components (server, locator and registry)
@@ -217,7 +228,7 @@ func (g *Gate) handleConnect(conn network.Conn) {
 	cid := conn.ID()
 
 	if state := g.getState(); state != cluster.Work && state != cluster.Busy {
-		closeConnAsync(conn)
+		closeConnAsync(conn, cid)
 		return
 	}
 
@@ -244,32 +255,24 @@ func (g *Gate) handleConnect(conn network.Conn) {
 	} else {
 		g.mu.Unlock()
 		g.guard.remove(conn)
-		closeConnAsync(conn)
+		closeConnAsync(conn, cid)
 	}
 }
 
-// closeConnAsync closes conn in another goroutine because the connect callback runs inside the
-// transport read loop, and a transport's Close waits for that loop to exit.
-func closeConnAsync(conn network.Conn) {
+// closeConnAsync 异步关闭被拒绝的 CID，使读回调可以退出。连接对象复用后，旧任务会跳过新连接。
+func closeConnAsync(conn network.Conn, cid int64) {
 	xcall.Go(func() {
-		if err := conn.Close(); err != nil {
+		if err := conn.CloseIf(cid); err != nil && !errors.Is(err, errors.ErrConnectionClosed) {
 			log.Warnf("close conn failed: %v", err)
 		}
 	})
 }
 
-// handleDisconnect handles a closed connection.
-//
-// For a connection whose session is registered, it removes the local session synchronously and
-// queues the location cleanup and the Disconnect event for asynchronous delivery, completing the
-// WaitGroup counter once that work finishes; a connection that is not registered (rejected during
-// the closing phase) only has its rate limiter bucket and guard entry released. When session
-// security is enabled, the Disconnect event is triggered only for a connection whose Connect event
-// was committed, and it waits for an in-flight Connect delivery, so the two events always arrive in
-// order: the Connect event is deferred until the handshake is confirmed and the Disconnect event is
-// skipped entirely when the connection is removed first. RemConn atomically performs the existence
-// check and removal, so when concurrent duplicate disconnects happen only the first call takes
-// effect, keeping the WaitGroup's Add/Done balanced.
+// handleDisconnect 同步移除本地物理会话，再异步清理位置并尝试投递 Disconnect。
+// wg 在位置清理及事件的本地投递尝试结束后归还；它不是远端接收或执行确认。
+// Destroy 随后关闭 Node 客户端时，尚未写出的普通事件允许被丢弃。
+// 安全会话等待 Connect 的本地投递先结束；握手未确认时不发送 Disconnect。
+// remConn 原子判定并移除会话，重复断线只会归还一次计数；拒绝的连接仅清理限流与 guard。
 func (g *Gate) handleDisconnect(conn network.Conn) {
 	var (
 		cid   = conn.ID()
@@ -295,6 +298,13 @@ func (g *Gate) handleDisconnect(conn network.Conn) {
 
 	if g.session.remConn(conn) {
 		uid := conn.UID()
+		notifyDisconnect := func() {
+			if g.security != nil {
+				g.security.deliverDisconnect(state, cid, uid)
+			} else {
+				g.proxy.trigger(g.ctx, cluster.Disconnect, cid, uid)
+			}
+		}
 
 		// The local session is gone, so the remaining work no longer needs the connection. Queue
 		// it so a slow locator does not hold the close callback, and release the wait count after
@@ -306,18 +316,14 @@ func (g *Gate) handleDisconnect(conn network.Conn) {
 				// Remove the local connection before waiting for a pending location write. Bind
 				// either observes the removal before writing, or this cleanup follows its write.
 				userLock = g.userBindings.lock(uid)
-				if online, _ := g.session.has(cluster.User, uid); !online {
+				if online, _ := g.session.has(cluster.User, uid); !online && userLock.retained == 0 {
 					ctx, cancel := context.WithTimeout(g.ctx, 3*time.Second)
 					defer cancel()
 					_ = g.proxy.cleanupGate(ctx, cid, uid)
 				}
 			}
 
-			if g.security != nil {
-				g.security.deliverDisconnect(state, cid, uid)
-			} else {
-				g.proxy.trigger(g.ctx, cluster.Disconnect, cid, uid)
-			}
+			notifyDisconnect()
 
 			g.wg.Done()
 

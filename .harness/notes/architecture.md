@@ -6,14 +6,14 @@
 
 | 项目 | 基线 |
 | --- | --- |
-| 阅读日期 | 2026-10-08 |
-| 框架版本 | `due.Version = v2.6.2` |
-| 代码提交 | `853dfa3d0311231c114d7ecfa6de6f2ebab0a03a` |
-| 分支 | `v2-feature-main` |
+| 基线核对日期 | 2026-11-28 |
+| 框架版本 | 正式 `v2.6.8` 加 tx 集成扩展 |
+| 上游基线提交 | `75fb214d63bee63cde8e6363124c6fae2f32d37f`（`v2.6.8`） |
+| 维护分支 | `ngnl47/due-for-tx` 的 `feature/tx-integration`；`main` 保留官方 v2.6.8 |
 | 根模块 | `github.com/dobyte/due/v2` |
 | Go 要求 | 当前根模块与子模块声明 `go 1.27.0` |
 | 组织方式 | 多 Go module 单仓库；本次快照包含 30 个 `go.mod` |
-| 分析方法 | 静态阅读入口、集群、协议、并发及插件实现，并对照相关回归测试；未执行部署、测试或性能测量 |
+| 分析范围 | 保留上游架构说明，本轮核对 tx 集成扩展与 v2.6.8 重叠改动；执行相关本地回归，不作为全部插件或性能验证 |
 
 文中的“已实现”表示源码中存在相应路径，不等同于对所有故障条件给出保证。README 中的吞吐数字不作为本项目容量预算，旧指南里的默认值也不覆盖当前代码。
 
@@ -105,7 +105,7 @@ due/
 ├── transport/                  微服务 Transporter 接口与 gRPC/RPCX
 ├── core/                       buffer、queue、endpoint、limiter、pool 等
 ├── task/                       任务池和任务组
-├── registry/, locate/          实例发现与用户定位
+├── registry/, locate/          实例发现与实体绑定定位
 ├── etc/, config/, env/, flag/  启动配置、配置中心与运行输入
 ├── cache/, lock/, eventbus/    缓存、分布式锁、事件抽象与插件
 ├── encoding/, crypto/          内容编解码、加解密与签名
@@ -532,15 +532,21 @@ etcd watcher 默认约每 5 分钟全量校正；etcd/Consul 的 Services 在 ma
 | 信息 | 存储与作用 |
 | --- | --- |
 | 实例地址/能力 | Registry；回答 NID/GID 对应哪个服务端点 |
-| 用户网关归属 | Redis String；回答 UID 当前对应哪个 GID |
-| 用户节点归属 | Redis Hash，以 Node 服务组为 field；回答 UID 在某组对应哪个 NID |
+| 实体网关归属 | Redis String；回答 UID 当前对应哪个 GID |
+| 实体节点归属 | Redis Hash，以 Node 服务组为 field；回答 UID 在某组对应哪个 NID |
 | Actor 绑定 | Node 本地 Scheduler；回答 UID+Kind 对应哪个本机 Actor |
+
+Locator 已恢复原生 `uid int64` 与 Event.UID。类别隔离使用 Redis Locator 的静态前缀，复用客户端；原生用户缓存不再承担 Key.Kind 筛选。Redis 实现保留独立 `BindNodeIfAbsent` 扩展，以 Lua 原子返回已有或新建宿主，不覆盖原生 BindNode 的显式覆盖语义。完整 API、存储及升级边界见 [Locator](../../locate/README.md)。
 
 Redis BindGate 覆盖 GID并保留已有 TTL，BindNode 覆盖服务组字段；实现不主动为新定位数据设置 TTL。Unbind 使用 Lua 比较 GID/NID 后删除，旧实例不能误删已换绑的新位置；不匹配时无删除，API 仍可能返回 nil。
 
 存储更新后再单独 Pub/Sub 通知，通知失败可能仅记录日志而绑定返回成功。Watcher 容量 1024，满时丢旧事件；断线重订阅不提供历史补放。链接器的本地位置缓存因此是尽力通知更新，并有查询/部分失败再定位路径，不是严格一致的全局会话表。
 
+Watch 的同组观察方共享订阅。停止其中一个观察方不关闭其他观察方使用的订阅；最后一个 `Watcher.Stop` 或 `Locator.Close` 取消管理器后，关闭当前 Redis PubSub，解除无消息时的阻塞读取，并等待接收协程退出。fork 在每次订阅建立时登记取消回调，重订阅时撤销旧回调并绑定新订阅，不在每条消息上增加取消管理。回归见 [watcher_close_test.go](../../locate/redis/watcher_close_test.go)，覆盖空闲关闭、共享订阅和重连后关闭；不改变定位通知的尽力语义。
+
 NodeLinker 观察绑定到本 NID 的用户时登记 Node 关闭等待计数，解绑定或迁出时释放；定位通知质量也会影响局部缓存与停服等待。进程崩溃后，Registry 租约到期不会自动删除所有 Locator 记录。
+
+`Proxy.ReleaseNodeBindings()` 是显式关闭扩展：只允许 Hang 或已关闭的 Shut，运行期间返回 ErrIllegalOperation。调用方先关闭业务准入，再释放本节点用户绑定等待；这不发布正常退出或允许接管的确认；不会删除远端 Locator、清空位置缓存或代替 Actor/异步任务排水。分片锁串行缓存变更、计数登记和释放，释放后迟到的位置通知仍能更新缓存，但不再增减绑定等待。该操作不可逆，不用于临时挂起再恢复 Work；正常原生解绑流程不需要调用。关闭仍等待原 Hook 和其他任务，不能用 Destroy 强制结束冒充写回完成。
 
 **业务建议**：登录和迁移使用 session generation 或业务 fencing、明确旧连接踢除与位置校正；为崩溃后的旧绑定设计清理和恢复。定位 Hash 不能替代持久的玩家/房间状态表。
 
@@ -882,3 +888,138 @@ request ID、UID、room ID、GID/NID、Route、generation 用于日志和追踪�
 | 缓存、锁、事件保证什么 | `cache/`、`lock/`、`eventbus/` 的具体实现 |
 
 维护本文时先更新代码 SHA、版本及模块基线，再核查通信路径、默认值和接口契约。涉及路由选项、Context/Buffer 所有权、ACK、状态选择、Actor 终结或配置合并的变更，应同步修改对应设计章节和验证场景；业务建议始终与已实现机制分开描述。
+
+## 21. tx 接入的原生发送装配与动态监听（2026-11-23）
+
+Node 定向 Tell 使用原生 `Proxy.Deliver`；Gate 上行使用原生网络收包与 Route 分派；仅发 Call/控制的调用方借用共享 Transporter，不创建 Node。
+
+```text
+Node 发送方 → Proxy.Deliver ─┐
+                           ├→ 各自现有 NodeLinker / DRPC → 目标 Node
+客户端 → Gate 原生 receive/deliver ─┘
+Call-only   → Transporter.NewClient → 已登记的 Node RPC 服务
+```
+
+动态监听不再临时占端口后释放：`core/net.ParseListenAddr` 保留端口 0；DRPC 在同步 Start 中监听并补齐端点。gRPC 的 Node 启动调用是异步的，因此在 NewServer 中建立真实监听，再向 Node 返回可登记的端点；Stop 也负责释放尚未进入 Serve 的监听。固定端口仍可配置，其他 ParseAddr 调用者不在本批改动范围。
+
+Node/Gate 关闭自身链接，应用共享资源所有者最后关闭 Registry/Locator/Transporter。原生 NodeLinker 的 Watch Next 可阻塞；组件取消不是 Next 已返回的确认，Registry.Close 负责最终结束仍在等待变化的订阅。原生发现首份名单异步建立，尚未发现 NID 时直接返回错误，不自动重投。
+
+## 22. Gate 原生上行与测试入口（2026-11-27）
+
+
+```text
+cluster/gate/
+├── proxy.go                    # 原生收包、Route/UID 寻址与连接事件
+├── native_receive_test.go      # 真实内部连接、CID/UID、顺序及关闭后拒绝转发
+└── delivery_discovery_test.go  # 原生成员更新、摘除和端点错误
+```
+
+客户端测试从网络连接写原生 Packet；内部业务 Tell 使用 Node `Proxy.Deliver`，接入准备等 Call-only 调用借 Transporter 定向调用已登记的 Node RPC 服务。未新增 Node、目录或发送兼容层。
+
+单播/批量下行与订阅委托、SID 的用户绑定保留、Gate.Disconnect 及必要关闭修复继续保留。它们增强逻辑会话，不全量接管 Gate 上行。
+
+## 23. Gate 单播下行委托（2026-11-25）
+
+```text
+cluster/gate/
+├── push_handler.go       # PushHandler / WithPushHandler：物理连接查找前的单播接点
+├── provider.go           # 关闭检查 → 委托 → 未处理时原生 session.push
+└── push_handler_test.go  # 接纳/拒绝/原生发送、关闭及缓冲释放回归
+```
+
+`gate.WithPushHandler(handler)` 允许应用把原生 Response/Push 接入逻辑会话邮箱；默认 nil 不改变既有路径。Handler 接收 context、Session kind、target、disconnect 和已封包 buffer；不新增 SID、Locator、网络协议或发送队列。广播、频道发布和多目标直达组播走第 25 节批量入口；原生降为单播的组播仍经过该单播入口。
+
+| 返回 | 处理 | 原 buffer 所有权 |
+| --- | --- | --- |
+| false, nil | 未托管，继续查连接并原生发送 | 原生发送链释放 |
+| true, nil | 已接管，不再查物理连接 | Gate 释放 |
+| 任意 handled, 非 nil error | 拒绝，不回退、不触发原生缺失用户解绑 | Gate 释放 |
+
+Handler 只在回调期间只读借用 buffer，不能修改、Release、Delay 或异步持有；需要长期缓存则复制字节，应用自己持有副本。Handler 可以并发执行，须同步自身状态；只完成本地接纳，不等待客户端消费。已接管 disconnect=true 时也由 Handler 负责关闭语义，不能把入邮箱成功当作已经关闭。Gate Shut 时在委托前拒绝并释放；Hang 沿用原生行为。
+
+接入者须保留原响应的 CID 与原逻辑会话关系，不能把旧请求改投当前 UID 的新会话；连接消失前后的逻辑会话处理由接入者决定。回放直接写当前连接，不再进入委托。原生 Response 的 Ack=false 仍只表达本地投递；内部 Push 的 Ack=true 不是客户端累计 Ack。
+
+当前 txgame 正式 Network 已通过 Node Response/Push 和 Due DRPC 接入 Gate 内嵌 SID 邮箱，不再使用旧发布 RPC。玩家 Gate 的无 SID 业务下行拒绝或跳过，不回退 socket；Gate 本地登录控制响应仍直写连接。Due 未配置委托时保持原生发送能力。
+
+## 24. Gate 逻辑绑定保留（2026-11-25）
+
+```text
+cluster/gate/
+├── binding_retention.go       # RetainUserBinding：取得与释放 UID 本地保留资格
+├── binding.go                 # 分片取得/回收按 ID 控制锁，UID 锁内维护资格计数
+├── gate.go                    # 断线删物理连接，仍有资格时保留 Locator
+├── provider.go / proxy.go     # 失败发送、迟到绑定和物理解绑遵守同一资格
+└── binding_retention_test.go  # 断线、独立释放、错误重试与并发释放
+```
+
+`Gate.RetainUserBinding(uid)` 返回 `release(ctx) error`。应用在逻辑会话绑定物理连接之前取得资格，在逻辑会话退出、过期、淘汰时释放；短断不释放。接口本身不写 Locator，仍由原生 Bind 建立 UID→Gate。它不创建 SID、不缓存消息、不保持物理在线、不延长 Gate 进程寿命；未使用该接口时保持 Due 原生断线解绑行为。
+
+每个逻辑会话取得自己的释放函数，不能复用旧 SID 的函数作为新 SID 的资格。释放函数可并发、可重复调用，旧函数不会重复扣减新资格，已成功返回后不再访问 Locator；最后一份资格归还且没有在线连接时，使用原生 `UnbindGate(uid, gid)` 条件删除。解绑失败返回错误，调用方可沿用自己的有限期限重试同一函数；不在 Due 增加自动重试。应用必须在关闭 Locator 前结束资格与清理；崩溃遗留归属的处理不由此接口承诺。
+
+```go
+release, err := gate.RetainUserBinding(uid)
+if err != nil {
+    return err
+}
+// 接纳所有者保存 release；原生 BindGate 完成后才开放业务。
+// 短断继续持有；最终终止 SID 和物理接入后：
+return release(ctx)
+```
+
+当前 txgame 正式 Network 按 SID 生命周期持有资格。复用原控制锁入口和 Redis 条件解绑，控制锁改为按 ID 独立，分片只保护锁条目取得/回收；无操作且无资格时回收。原生定位写入与释放在同一 UID 锁内完成，物理 session.bind 保持在锁外，避免同步关闭旧连接时死锁；不同 UID 不因远端 I/O 互相阻塞。不加网络协议、第二套目录或逐消息查询。批量下行和频道订阅已接入正式 SID 邮箱，接口与所有权见下一节。
+
+## 25. Gate 批量下行与订阅委托（2026-11-25）
+
+```text
+cluster/gate/
+├── batch_handler.go    # 批量请求/收件快照/结果；可选批量与订阅委托
+├── provider.go         # 关闭准入检查，进入委托及原生路径
+└── session.go          # 原生物理收件快照与批量发送，未托管订阅仍随连接清理
+```
+
+`WithBatchPushHandler` 覆盖本 Gate 的 Multicast、Broadcast、Publish。原生 GateLinker 仍负责集群分发和计数，尤其 Publish 不限于发起者或业务 owner 所在 Gate。原生单收件组播及无 GID 用户组播可能走 Push，逻辑邮箱应同时装配 `WithPushHandler`。
+
+委托收到请求、原生收件 CID/UID 快照和已编码 buffer，返回 Accepted 与 HandledCIDs；后者必须包含拒绝的托管收件人。Due 只向剩余原生连接发送，不能因一部分拒绝就把整批回退。原 buffer 只读借用、不得 Release/Delay/异步持有；应用保留消息时每 Gate 批复制一次即可，各逻辑邮箱共享不可变正文。Due 最终将原 buffer 交给剩余原生收件人或释放，均只移交一次。部分成功返回接纳计数并记录失败；全部失败返回错误。Ack=false 不等待远端结果，Ack=true 也不表示客户端确认。
+
+`WithSubscriptionHandler` 拦截 Subscribe/Unsubscribe，按请求 Kind 返回已接管的目标 ID（拒绝也包含），其余目标沿原生路径。SID 存活资格、短断时订阅保留、恢复时 CID 校验、结束时清理均归应用；Due 不新增 SID、频道目录或邮箱。默认 nil 保留物理连接订阅行为。UID 控制针对当前用户会话；需要隔离迟到请求时使用原生带 GID/CID 的控制（如 Node Context.Subscribe 不传 UID）。委托错误不回滚其他目标，也不授权整体重投。
+
+当前 txgame 正式入口已接管批量业务候选和订阅目标，包括拒绝或跳过的无 SID 目标；不进入原生物理连接回退。SID 的独立 pump 使用原生 WS 限时等待，未安装委托的其他 Due 应用仍使用原生路径。N1-G2 阶段的关闭断言差异及后续处理见第 26 节和 tx 日期化报告。
+
+## 26. Gate 关闭与 Disconnect 通知的确认边界（2026-11-25）
+
+`handleDisconnect` 移除本地会话、清理位置并尝试向 Node 投递事件，之后归还 Gate 的 wg。`NodeLinker.Trigger` 等待本地发送尝试结束；底层 `node.Client.Trigger` 使用 `Push(seq=0)`，没有远端确认。Gate.Close 等待该本地阶段，不等待远端 Trigger 或业务 Handler 执行。Gate.Destroy 随后关闭内部连接，DRPC Client.Close 会释放未写出的发送队列，不是 Flush。
+
+```text
+物理连接结束
+  → 移除本地会话
+  → 位置清理 + Disconnect 本地投递尝试
+  → Gate wg 归还
+  → Destroy 关闭内部连接、释放未写队列
+                 └─ Node 可能已收到事件，也可能未收到；没有远端确认屏障
+```
+
+原 `TestGateDestroyWaitsForDisconnectCleanup` 在 Destroy 后断言远端必达，与上述原生语义不一致。现保留本地清理等待、关闭期间拒绝新绑定、定位清理断言，改名为 `TestGateDestroyWaitsForLocalDisconnectCleanup`。另用保持链路存活的 `TestGateCloseDoesNotWaitForRemoteDisconnectHandler` 核对真实事件身份，阻塞远端处理时 Gate 仍可完成 Close/Destroy；`TestClientCloseDiscardsAcceptedUnwrittenTrigger` 确定性验证队列已接纳但未写出的事件在 Close 时释放。
+
+不新增事件 ACK、网络重投、Flush、关闭重试或延时等待。应用不能以普通 Disconnect 通知作为必须成功的业务退出/持久化确认；SID、本地资源和已开始工作的收尾仍由各自所有者执行。测试及注释调整不改变运行时，去注释语法树对比通过；定向普通与 race 各 10 次、Gate/Node 传输/DRPC 全包普通回归及相关 vet 通过。
+
+## 27. Gate 端点缺失后的有限重定位（2026-11-26）
+
+原生 Gate 的 Stateful 投递在缓存 NID 无对应路由端点时，尚未调用发送入口。`NodeLinker.doRPC` 此时条件删除 UID/服务/旧 NID 的本地缓存，复用 `LocateNode` 最多重定位一次，并以当前 Dispatcher 查找端点；有效则完成当前请求的首次发送。发送入口之后的错误不触发这次恢复，不重投业务；仍使用原调用 context。
+
+不新增 Gate 查询 API，不更改 Redis 权威绑定、Registry、消息格式或正常缓存命中路径。权威绑定仍指向不可用节点时失败，不根据成员缺席挑选新宿主。只作用于 Gate；Node 自身绑定缓存参与关闭计数，保持原行为。显式 NID、整条 Route 缺失，以及旧节点仍在线时遗漏位置通知不由该分支处理。
+
+底层回归 `internal/link/node_relocate_test.go` 核对查询与发送入口次数、错误和 Node 绑定计数；应用侧原生 Gate 隔离回归继续验证遗漏通知后同次请求、SID 响应顺序和 Ack 裁剪。普通 Tell 的本地接纳语义不变。
+
+## 28. Gate 本地拒绝后的物理连接关闭（2026-11-26）
+
+`Gate.Disconnect(cid)` 按本 Gate 的 CID 调用既有 `session.close → Conn.Close`，不经过 Node 或远端 RPC。使用原生优雅关闭：先排空已入队发送数据，沿用网络 Server 的关闭期限，随后结束网络连接及同步断开回调。连接不存在、Gate 已关闭或底层关闭失败均返回原生错误；不提供 UID 广播、强制关闭选项或新控制协议。
+
+该调用会等待，不能在自身 Connect/Receive 等读取回调内同步调用；应用须异步执行并等待任务回收。完成不代表客户端 Ack、不等待 Gate 的异步位置清理或远端 Disconnect Handler。SID 保留、终止和回放仍由逻辑邮箱负责，物理连接关闭不替应用选择 SID 策略。
+
+N1 隔离接入已用该入口替换借 Game Proxy 发起的拒绝关闭。TCP/WS 客户端先读拒绝响应，再验证服务端断开；旧 Game 已 Close/Destroy 也能完成。正式接入未切换。
+
+## 29. 原生 WebSocket 数据帧与应用边界
+
+WS 使用原生 packet.Read；应用通过 WithBufferBytes 配置正文上限。文本消息忽略，二进制消息读取首个 Due 帧。txgame 使用进程级 `runtime.packet.bufferBytes`，每条 WS 消息发送一个完整数据帧；TickHeartbeat 间隔为 0，客户端仅发送数据帧。
+
+原生 Queue.Write 限时等待由当前连接承接。txgame 的集群业务下行全部委托给 SID 邮箱，无 SID 时拒绝或跳过，不回退 socket；本地登录控制响应仍可直接发送。单播/批量/订阅委托、逻辑绑定保留及 CloseIf 安全关闭的契约见前述各节。
