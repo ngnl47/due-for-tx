@@ -31,35 +31,40 @@ func (p *provider) Trigger(ctx context.Context, gid string, cid, uid int64, even
 func (p *provider) Deliver(ctx context.Context, gid, nid string, cid, uid int64, buf buffer.Buffer) error {
 	if p.node.isShut() {
 		buf.Release()
+		p.node.messageRejected(cluster.MessageShutdown, 0)
 		return errors.ErrNodeShutdown
 	}
 
 	route, seq, message, err := packet.UnpackMessage(buf)
 	if err != nil {
 		buf.Release()
+		p.node.messageRejected(cluster.MessageUnpack, 0)
 		return err
 	}
 
 	stateful, ok := p.node.router.CheckRouteStateful(route)
 	if !ok && !p.node.router.HasDefaultRouteHandler() {
 		buf.Release()
-		log.Warnf("message routing does not register handler function, route: %v", route)
+		p.node.messageRejected(cluster.MessageRoute, route)
 		return nil
 	}
 
 	if stateful {
 		if uid == 0 {
 			buf.Release()
+			p.node.messageRejected(cluster.MessageUID, 0)
 			return errors.ErrInvalidArgument
 		}
 
 		if _, ok, err = p.node.proxy.AskNode(ctx, uid, p.node.opts.name, p.node.opts.id); err != nil {
 			buf.Release()
+			p.node.messageRejected(cluster.MessageLocate, 0)
 			return err
 		}
 
 		if !ok {
 			buf.Release()
+			p.node.messageRejected(cluster.MessageSession, 0)
 			return errors.ErrNotFoundSession
 		}
 	}
@@ -75,4 +80,13 @@ func (p *provider) GetState() (cluster.State, error) {
 // SetState sets the node state. It returns the error reported while setting the state.
 func (p *provider) SetState(state cluster.State) error {
 	return p.node.setState(state)
+}
+
+// messageRejected 仅记录本地路由分派前的拒绝。已返回给 Next 调用方的错误由调用方处理。
+func (n *Node) messageRejected(reason cluster.MessageFailure, route int32) {
+	if observe := n.opts.messageFailure; observe != nil {
+		observe(reason)
+	} else if reason == cluster.MessageRoute {
+		log.Warnf("message routing does not register handler function, route: %v", route)
+	}
 }

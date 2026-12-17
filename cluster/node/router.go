@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/queue"
 	"github.com/dobyte/due/v2/log"
 )
@@ -171,6 +172,7 @@ func (r *Router) deliver(gid, nid, pid string, cid, uid int64, seq, route int32,
 
 	if err := r.queue.Write(req); err != nil {
 		req.release()
+		r.node.messageRejected(cluster.MessageEnqueue, 0)
 		return err
 	}
 
@@ -205,8 +207,9 @@ func (r *Router) handle(req *request) {
 
 	route, ok := r.routes[req.route]
 	if !ok && r.defaultRouteHandler == nil {
+		routeID := req.route
 		req.compareVersionRecycle(version)
-		log.Warnf("message routing does not register handler function, route: %v", req.route)
+		r.node.messageRejected(cluster.MessageRoute, routeID)
 		return
 	}
 

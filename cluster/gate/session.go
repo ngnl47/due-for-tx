@@ -540,7 +540,8 @@ func (s *session) nativeBatch(r BatchPushRequest, buf buffer.Buffer) (int64, err
 	for _, group := range groups {
 		total += len(group)
 	}
-	return s.doBatchPush(r.Disconnect, buf, total, groups...)
+	n, err := s.doBatchPush(r.Disconnect, buf, total, groups...)
+	return finishBatch(n, err, nil)
 }
 
 // batchConnections 复用原生选择规则；频道快照只读，不在委托中过滤或修改原切片。
@@ -804,15 +805,9 @@ func (s *session) doBatchPush(disconnect bool, buf buffer.Buffer, total int, lis
 			}
 		}
 
-		if err := eg.Wait(); err != nil {
-			if num == 0 {
-				return 0, err
-			}
-
-			log.Warnf("batch push partial failed: total = %d, err = %v", num, err)
-		}
-
-		return num, nil
+		// 等所有发送结束再读接纳数；部分失败与委托结果在同一出口结算。
+		err := eg.Wait()
+		return num, err
 	}
 }
 

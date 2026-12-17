@@ -76,6 +76,11 @@ func (g *Gate) Name() string {
 	return g.opts.name
 }
 
+// ConnectionCount 返回本 Gate 已接纳且尚未移除的物理连接数，包含尚未绑定用户的连接。
+func (g *Gate) ConnectionCount() int64 {
+	return g.session.connCount.Load()
+}
+
 // Disconnect 按 CID 优雅关闭本 Gate 的物理连接，不经过 Node 或远端 RPC。
 // 关闭等待发送队列排空（或关闭期限到达）、网络退出及同步断开回调；连接不存在或关闭失败返回原生错误。
 // 不确认客户端已收到消息，也不等待异步位置清理或远端业务退出通知完成。

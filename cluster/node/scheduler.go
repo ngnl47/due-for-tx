@@ -445,7 +445,9 @@ func (s *Scheduler) dispatchRequest(ctx Context) error {
 
 	act, ok := s.loadActor(uid, kind.(string))
 	if !ok {
-		log.Errorf("dispatch request failed, uid = %v route = %v kind = %v", uid, ctx.Route(), kind)
+		if s.node.opts.messageFailure == nil {
+			log.Errorf("dispatch request failed, uid = %v route = %v kind = %v", uid, ctx.Route(), kind)
+		}
 		return errors.ErrNotBindActor
 	}
 

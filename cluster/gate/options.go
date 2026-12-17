@@ -91,6 +91,8 @@ type linkerOptions struct {
 
 // options are the gate options.
 type options struct {
+	messageFailure func(cluster.MessageFailure)
+
 	// 可选的本地逻辑会话委托；缺省保留原生物理连接路径。
 	pushHandler         PushHandler
 	batchPushHandler    BatchPushHandler
@@ -654,4 +656,10 @@ func WithMetadata(metadata map[string]string) Option {
 			log.Warnf("the specified metadata is empty and will be ignored")
 		}
 	}
+}
+
+// WithMessageFailureHandler 用本地失败通知替代逐消息错误日志。回调须并发安全且不阻塞。
+// 不确认远端处理结果，也不改变路由、重试或返回值。未设置时沿用原生日志。
+func WithMessageFailureHandler(handler func(cluster.MessageFailure)) Option {
+	return func(o *options) { o.messageFailure = handler }
 }

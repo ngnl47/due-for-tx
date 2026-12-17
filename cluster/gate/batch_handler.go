@@ -85,7 +85,8 @@ func (p *provider) batchPush(ctx context.Context, r BatchPushRequest, buf buffer
 	}
 	handler := p.gate.opts.batchPushHandler
 	if handler == nil {
-		return p.gate.session.doBatchPush(r.Disconnect, buf, total, conns...)
+		n, err := p.gate.session.doBatchPush(r.Disconnect, buf, total, conns...)
+		return finishBatch(n, err, p.gate.opts.messageFailure)
 	}
 	candidates := make([]BatchRecipient, 0, total)
 	for _, group := range conns {
@@ -110,13 +111,26 @@ func (p *provider) batchPush(ctx context.Context, r BatchPushRequest, buf buffer
 	}
 	// 原缓冲只交还一次；零个原生收件人时 doBatchPush 也负责释放。
 	native, nativeErr := p.gate.session.doBatchPush(r.Disconnect, buf, len(remaining), remaining)
-	accepted := result.Accepted + native
-	err = batchErrors(delegatedErr, nativeErr)
-	if accepted > 0 && err != nil {
-		log.Warnf("批量下行部分失败 operation=%s accepted=%d err=%v", r.Operation, accepted, err)
-		err = nil
+	return finishBatch(result.Accepted+native, batchErrors(delegatedErr, nativeErr), p.gate.opts.messageFailure)
+}
+
+// finishBatch 一批仅观察一次部分失败。已有接纳时仍只返回接纳数，避免整批重投。
+func finishBatch(accepted int64, err error, observe func(cluster.MessageFailure)) (int64, error) {
+	if err == nil {
+		return accepted, nil
 	}
-	return accepted, err
+	if accepted == 0 {
+		if observe != nil {
+			observe(cluster.MessageBatch)
+		}
+		return 0, err
+	}
+	if observe != nil {
+		observe(cluster.MessagePartial)
+	} else {
+		log.Warnf("批量下行部分失败 accepted=%d err=%v", accepted, err)
+	}
+	return accepted, nil
 }
 
 func (p *provider) subscription(ctx context.Context, r SubscriptionRequest) error {

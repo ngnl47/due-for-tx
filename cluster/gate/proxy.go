@@ -2,6 +2,7 @@ package gate
 
 import (
 	"context"
+	"log/slog"
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
@@ -125,8 +126,12 @@ func (p *proxy) trigger(ctx context.Context, event cluster.Event, cid, uid int64
 // When route is 0 the message header is parsed from buf; otherwise route and seq must already
 // describe buf, which lets a message that was unpacked and repacked on its way skip a second parse.
 func (p *proxy) deliver(ctx context.Context, conn network.Conn, route, seq int32, buf buffer.Buffer) {
+	observe := p.gate.opts.messageFailure
 	if p.gate.isShut() {
 		buf.Release()
+		if observe != nil {
+			observe(cluster.MessageShutdown)
+		}
 		return
 	}
 
@@ -135,7 +140,11 @@ func (p *proxy) deliver(ctx context.Context, conn network.Conn, route, seq int32
 	if route == 0 {
 		if route, seq, err = packet.ExtractRouteSeq(buf); err != nil {
 			buf.Release()
-			log.Errorf("unpack message failed: %v", err)
+			if observe != nil {
+				observe(cluster.MessageUnpack)
+			} else {
+				log.Errorf("unpack message failed: %v", err)
+			}
 			return
 		}
 	}
@@ -148,16 +157,22 @@ func (p *proxy) deliver(ctx context.Context, conn network.Conn, route, seq int32
 		Route:  route,
 		Buffer: buf,
 	}); err != nil {
+		reason := cluster.MessageDelivery
 		switch {
-		case errors.Is(err, errors.ErrNotFoundRoute), errors.Is(err, errors.ErrNotFoundEndpoint):
-			log.Warnf("deliver message failed, cid: %d uid: %d route: %d seq: %d err: %v", cid, uid, route, seq, err)
-		default:
+		case errors.Is(err, errors.ErrNotFoundRoute):
+			reason = cluster.MessageRoute
+		case errors.Is(err, errors.ErrNotFoundEndpoint):
+			reason = cluster.MessageEndpoint
+		}
+		if observe != nil {
+			observe(reason)
+		} else if reason == cluster.MessageDelivery {
 			log.Errorf("deliver message failed, cid: %d uid: %d route: %d seq: %d, err: %v", cid, uid, route, seq, err)
+		} else {
+			log.Warnf("deliver message failed, cid: %d uid: %d route: %d seq: %d err: %v", cid, uid, route, seq, err)
 		}
-	} else {
-		if mode.IsDebugMode() {
-			log.Debugf("deliver message success, cid: %d uid: %d route: %d seq: %d", cid, uid, route, seq)
-		}
+	} else if mode.IsDebugMode() && log.GetLogger().Enabled(ctx, slog.LevelDebug) {
+		log.Debugf("deliver message success, cid: %d uid: %d route: %d seq: %d", cid, uid, route, seq)
 	}
 }
 

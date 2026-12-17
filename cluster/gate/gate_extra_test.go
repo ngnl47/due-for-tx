@@ -1169,6 +1169,9 @@ func TestGateProviderQueries(t *testing.T) {
 	if err != nil || total != 1 {
 		t.Fatalf("unexpected stat: %d, err: %v", total, err)
 	}
+	if got := f.gate.ConnectionCount(); got != total {
+		t.Fatalf("本地物理连接数为 %d，与 Stat 返回的 %d 不一致", got, total)
+	}
 
 	if err = p.Disconnect(ctx, cluster.Conn, conn.ID(), false); err != nil {
 		t.Fatalf("disconnect failed: %v", err)

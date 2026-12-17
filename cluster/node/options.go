@@ -5,6 +5,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/crypto"
 	"github.com/dobyte/due/v2/encoding"
 	"github.com/dobyte/due/v2/etc"
@@ -71,6 +72,8 @@ type linkerOptions struct {
 
 // options holds the node options.
 type options struct {
+	messageFailure func(cluster.MessageFailure)
+
 	// Startup context.
 	//
 	// It is the parent context of the node lifecycle context and of the internal linker contexts,
@@ -571,4 +574,10 @@ func WithLinkerCommandWriteTimeout(commandWriteTimeout time.Duration) Option {
 			log.Warnf("the specified linker's commandWriteTimeout is less than zero and will be ignored")
 		}
 	}
+}
+
+// WithMessageFailureHandler 用本地失败通知替代逐消息错误日志。回调须并发安全且不阻塞。
+// 不确认远端处理结果，也不改变路由、重试或返回值。未设置时沿用原生日志。
+func WithMessageFailureHandler(handler func(cluster.MessageFailure)) Option {
+	return func(o *options) { o.messageFailure = handler }
 }
