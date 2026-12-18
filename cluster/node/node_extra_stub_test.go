@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/dobyte/due/v2/cluster"
@@ -267,7 +266,7 @@ func (c *stubCodec) Unmarshal(data []byte, v any) error {
 // stubNode creates a node backed by stubs so that no external service is required, and returns the
 // stubs as well so that tests can inspect and tweak them. The stub watchers are always released at
 // the end of the test.
-func stubNode(t *testing.T, opts ...Option) (*Node, *stubLocator, *stubRegistry) {
+func stubNode(t testing.TB, opts ...Option) (*Node, *stubLocator, *stubRegistry) {
 	t.Helper()
 
 	locator := &stubLocator{gid: "gate-1", nid: "node-2", watchDone: make(chan struct{})}
@@ -291,7 +290,7 @@ func stubNode(t *testing.T, opts ...Option) (*Node, *stubLocator, *stubRegistry)
 }
 
 // newTestNode creates a node backed by stubs and discards the stub references.
-func newTestNode(t *testing.T, opts ...Option) *Node {
+func newTestNode(t testing.TB, opts ...Option) *Node {
 	t.Helper()
 
 	n, _, _ := stubNode(t, opts...)
@@ -308,24 +307,4 @@ func setWorking(n *Node) {
 // newTestNodeCtx returns a plain background context for option tests.
 func newTestNodeCtx() context.Context {
 	return context.Background()
-}
-
-// stubProcessor is a test actor processor that counts its lifecycle callbacks.
-type stubProcessor struct {
-	initCount    atomic.Int32
-	startCount   atomic.Int32
-	destroyCount atomic.Int32
-}
-
-func (p *stubProcessor) Init() { p.initCount.Add(1) }
-
-func (p *stubProcessor) Start() { p.startCount.Add(1) }
-
-func (p *stubProcessor) Destroy() { p.destroyCount.Add(1) }
-
-// newStubProcessorCreator returns a creator producing stub processors.
-func newStubProcessorCreator() Creator {
-	return func(actor *Actor, args ...any) Processor {
-		return &stubProcessor{}
-	}
 }

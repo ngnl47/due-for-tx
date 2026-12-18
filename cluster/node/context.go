@@ -2,9 +2,10 @@ package node
 
 import (
 	"context"
-	"time"
 
 	"github.com/dobyte/due/v2/cluster"
+	"github.com/dobyte/due/v2/core/chains"
+	taskpool "github.com/dobyte/due/v2/task"
 	"github.com/dobyte/due/v2/transport"
 )
 
@@ -35,28 +36,16 @@ type Context interface {
 	// message comes from a gateway, it decrypts the message before deserializing. It reports an
 	// error when the payload is empty, or when decryption or deserialization fails.
 	Parse(v any) error
-	// Defer adds a deferred call to the call stack.
-	//
-	// This method behaves like the go defer statement and its scope is limited to the current
-	// handler function, so it is recommended over go defer. The difference is that Defer allows
-	// the call stack to be cancelled. The stack is cancelled automatically when Task or Next is
-	// called, and it can also be cancelled manually with Cancel. The optional bottom controls
-	// whether fn is pushed to the bottom of the stack; it is pushed to the top by default.
+	// Defer 登记当前阶段的收尾函数，默认从头部执行，bottom 为真时追加到尾部。
+	// 请求成功转交 Actor 时清空原链，投递失败时由原阶段执行。Task 继承原链。
+	// Defer 与 PostRoute 只负责收尾，不能再转交上下文。
 	Defer(fn func(), bottom ...bool)
 	// Cancel cancels the defer call stack.
 	Cancel()
-	// Clone clones the context.
-	//
-	// It creates a new independent context, which is used to deliver the message to another actor.
+	// Clone 复制消息及来源，不复制提交者的完成出口和收尾链。
 	Clone() Context
-	// Task submits a task.
-	//
-	// It is recommended over task.Add and go func; calling it automatically cancels every function
-	// in the defer call stack.
-	//
-	// Task must be called at most once per context and must not be combined with Next. The task
-	// shares the context object, which is recycled and has its fields cleared once the latest
-	// stage finishes; overlapping stages would otherwise observe a cleared context.
+	// Task 把当前上下文交给异步任务，调用方应立即返回。每个上下文最多调用一次，不能与 Next 混用。
+	// Node 已停止时不提交，仍由当前阶段收尾。Actor 内的串行工作不得转交 Task。
 	Task(fn func(ctx Context))
 	// Proxy returns the node proxy.
 	Proxy() *Proxy
@@ -101,42 +90,11 @@ type Context interface {
 	// Unsubscribe unsubscribes from a channel. When uids are specified, it unsubscribes the user
 	// channels; otherwise it unsubscribes the channel of the current connection.
 	Unsubscribe(channel string, uids ...int64) error
-	// BindActor binds an actor, establishing a binding between the current user and the given
-	// actor.
-	BindActor(kind, id string) error
-	// UnbindActor unbinds the actor of the given kind.
-	UnbindActor(kind string)
-	// Next dispatches the message down to the node.
-	//
-	// It hands the current message to the node's scheduler for a second dispatch. Calling it
-	// automatically cancels every function in the defer call stack.
+	// Next 只向装配时公开的方法投递一次。成功后调用方不能再使用请求，失败时仍可反馈。
+	// 事件向订阅者投递独立副本，原事件仍归当前调用方。
 	Next() error
-	// Spawn derives a new actor.
-	//
-	// creator creates the actor processor and opts configures the new actor. It reports an error
-	// when an actor with the same kind and ID already exists or when creation fails.
-	Spawn(creator Creator, opts ...ActorOption) (*Actor, error)
-	// Kill kills an existing actor, reporting whether it was killed successfully.
-	Kill(kind, id string) bool
-	// Actor returns the actor with the given kind and ID, and whether it exists.
-	Actor(kind, id string) (*Actor, bool)
-	// Invoke calls a function in a thread-safe manner.
-	//
-	// Inside a global handler, it calls proxy.Invoke; inside an actor processor, it calls
-	// actor.Invoke. The optional isBlock controls whether the call is blocking; it is non-blocking
-	// by default.
-	Invoke(fn func(), isBlock ...bool) error
-	// AfterFunc schedules f to run after d, matching the semantics of [time.AfterFunc].
-	//
-	// Inside a global handler, it calls proxy.AfterFunc; inside an actor processor, it calls
-	// actor.AfterFunc. The returned [Timer] can be cancelled with Timer.Stop.
-	AfterFunc(d time.Duration, f func()) (*Timer, error)
-	// AfterInvoke schedules f to run after d in a thread-safe manner.
-	//
-	// After the delay, f is executed serially through the task queue, which keeps it thread-safe.
-	// Inside a global handler, it calls proxy.AfterInvoke; inside an actor processor, it calls
-	// actor.AfterInvoke. The returned [Timer] can be cancelled with Timer.Stop.
-	AfterInvoke(d time.Duration, f func()) (*Timer, error)
+	// Actor 返回当前执行实例，Node 入口为 nil。可保留本代句柄，不能保留请求。
+	Actor() *Actor
 	// NewMeshClient creates a new mesh service client.
 	//
 	// The target can be given in three forms:
@@ -144,31 +102,13 @@ type Context interface {
 	//   - direct connection: direct://711baf8d-8a06-11ef-b7df-f4f19e1f0070
 	//   - service discovery: discovery://service_name
 	NewMeshClient(target string) (transport.Client, error)
-	// storeActor stores the current actor.
-	storeActor(actor *Actor)
-	// deleteActor deletes the current actor.
-	deleteActor()
-	// incrVersion increments the version and returns the new value.
-	incrVersion() int32
-	// decrVersion decrements the version and returns the new value.
-	decrVersion() int32
-	// loadVersion returns the current version.
-	loadVersion() int32
-	// compareVersionRecycle recycles the object after comparing the version.
-	//
-	// When the versions match, it runs the post route handlers and releases the context object.
-	compareVersionRecycle(version int32)
-	// compareVersionExecDefer executes the defer call stack.
-	//
-	// When the versions match, it fires the top function of the stack.
-	compareVersionExecDefer(version int32)
-	// cancelDefer cancels the defer call stack.
-	cancelDefer()
-	// recoverDefer recovers the defer call stack.
-	recoverDefer()
-	// releaseDefer releases the defer call stack. It clears the fields and returns the context
-	// object to the pool.
-	releaseDefer()
+	// enterActor 仅在成功交付后由目标执行者调用。
+	enterActor(*Actor)
+	runActor(bool)
+	// swapOwner 更换当前分派方，返回此前的持有者。
+	swapOwner(*contextOwner) *contextOwner
+	execDefer()
+	recycle()
 	// release releases the context. It clears the fields and returns the context object to the
 	// pool.
 	release()
@@ -182,3 +122,87 @@ const (
 	Event   Kind = iota // Event: an event message
 	Request             // Request: a request message
 )
+
+// contextOwner 由串行分派方复用。交付后只看自己的持有记录，不能再从可能已经回池的对象读取状态。
+type contextOwner struct {
+	current Context
+}
+
+func (o *contextOwner) take(ctx Context) {
+	o.current = ctx
+	ctx.swapOwner(o)
+}
+
+func (o *contextOwner) finish() {
+	if o.current == nil {
+		return
+	}
+
+	o.current.execDefer()
+	if ctx := o.current; ctx != nil {
+		o.current = nil
+		ctx.swapOwner(nil)
+		ctx.recycle()
+	}
+}
+
+// contextState 随请求或事件移动。交付前解除关联，接收方永远不会改写发送方的持有记录。
+type contextState struct {
+	actor *Actor // 仅当前持有者读写，随 Context 一并转交
+	owner *contextOwner
+	chain *chains.Chain
+}
+
+func (s *contextState) swapOwner(next *contextOwner) *contextOwner {
+	prev := s.owner
+	s.owner = next
+	return prev
+}
+
+func (s *contextState) Actor() *Actor { return s.actor }
+
+func (s *contextState) enterActor(actor *Actor) {
+	s.actor = actor
+	s.Cancel()
+}
+
+func (s *contextState) Defer(fn func(), bottom ...bool) {
+	if s.chain == nil {
+		s.chain = chains.NewChain()
+	}
+
+	if len(bottom) > 0 && bottom[0] {
+		s.chain.AddToTail(fn)
+	} else {
+		s.chain.AddToHead(fn)
+	}
+}
+
+func (s *contextState) Cancel() {
+	if s.chain != nil {
+		s.chain.Release()
+	}
+}
+
+func (s *contextState) execDefer() {
+	if s.chain != nil {
+		s.chain.FireHead()
+	}
+}
+
+// Task 是最后一个执行阶段。回池后只通过预先取得的 Node 归还登记。
+func submitContextTask(n *Node, ctx Context, fn func(Context)) {
+	if !n.doAddWait() {
+		return
+	}
+
+	if owner := ctx.swapOwner(nil); owner != nil {
+		owner.current = nil
+	}
+	taskpool.Add(func() {
+		defer n.doDoneWait()
+		defer ctx.recycle()
+		defer ctx.execDefer()
+		fn(ctx)
+	})
+}

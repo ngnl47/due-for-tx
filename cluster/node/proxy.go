@@ -312,26 +312,6 @@ func (p *Proxy) FetchNodeList(ctx context.Context, states ...cluster.State) ([]*
 	}
 }
 
-// BindActor binds an actor. It returns the error reported when the node is shut down or the binding
-// fails.
-func (p *Proxy) BindActor(uid int64, kind, id string) error {
-	if p.node.isShut() {
-		return errors.ErrNodeShutdown
-	} else {
-		return p.node.scheduler.bindActor(uid, kind, id)
-	}
-}
-
-// UnbindActor unbinds an actor. It returns the error reported when the node is shut down or the
-// unbinding fails.
-func (p *Proxy) UnbindActor(uid int64, kind string) error {
-	if p.node.isShut() {
-		return errors.ErrNodeShutdown
-	} else {
-		return p.node.scheduler.unbindActor(uid, kind)
-	}
-}
-
 // PackMessage packs a message. It returns the packed buffer, whose ownership is transferred to the
 // caller and must be released with [buffer.Buffer.Release], and the error reported when packing
 // fails.
@@ -584,31 +564,6 @@ func (p *Proxy) Task(f func()) error {
 	})
 
 	return nil
-}
-
-// Spawn creates a new actor. It returns the error reported when the node is shut down or the actor
-// fails to be created.
-func (p *Proxy) Spawn(creator Creator, opts ...ActorOption) (*Actor, error) {
-	if p.node.isShut() {
-		return nil, errors.ErrNodeShutdown
-	} else {
-		return p.node.scheduler.spawn(creator, opts...)
-	}
-}
-
-// Kill kills an existing actor. It reports whether the actor was killed successfully, and returns
-// false when the node is shut down or the actor does not exist.
-func (p *Proxy) Kill(kind, id string) bool {
-	if p.node.isShut() {
-		return false
-	} else {
-		return p.node.scheduler.kill(kind, id)
-	}
-}
-
-// Actor returns an actor and whether it exists.
-func (p *Proxy) Actor(kind, id string) (*Actor, bool) {
-	return p.node.scheduler.load(kind, id)
 }
 
 // watch starts watching.

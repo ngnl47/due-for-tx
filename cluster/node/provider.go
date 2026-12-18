@@ -69,7 +69,7 @@ func (p *provider) Deliver(ctx context.Context, gid, nid string, cid, uid int64,
 		}
 	}
 
-	return p.node.router.deliver(gid, nid, "", cid, uid, seq, route, message)
+	return p.node.router.deliver(gid, nid, nil, cid, uid, seq, route, message)
 }
 
 // GetState returns the current node state. The error is always nil.

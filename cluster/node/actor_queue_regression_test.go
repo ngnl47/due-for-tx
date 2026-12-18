@@ -1,228 +1,167 @@
 package node
 
 import (
-	"sync"
-	"sync/atomic"
+	"context"
 	"testing"
 	"time"
 
 	"github.com/dobyte/due/v2/cluster"
-	"github.com/dobyte/due/v2/core/queue"
 	"github.com/dobyte/due/v2/errors"
 )
 
 type actorQueueBaseContext = Context
 
-// actorQueueCompletionContext reports completion after the underlying context has been recycled.
+// 完成信号在底层对象归还后发出，复用包装对象不与消费者并发。
 type actorQueueCompletionContext struct {
 	actorQueueBaseContext
-	done chan<- struct{}
+	done chan struct{}
 }
 
-func (c *actorQueueCompletionContext) compareVersionRecycle(version int32) {
-	c.actorQueueBaseContext.compareVersionRecycle(version)
+func (c *actorQueueCompletionContext) recycle() {
+	c.actorQueueBaseContext.recycle()
 	c.done <- struct{}{}
 }
 
-func (c *actorQueueCompletionContext) release() {
-	c.actorQueueBaseContext.release()
-	c.done <- struct{}{}
-}
-
-// newActorQueueFixture starts an actor without external services or background watchers.
-func newActorQueueFixture(tb testing.TB, size int32, timeout time.Duration) (*Actor, *Node) {
-	tb.Helper()
-
-	n := &Node{router: &Router{}}
-	n.reqPool = &sync.Pool{New: func() any { return &request{node: n} }}
-	n.evtPool = &sync.Pool{New: func() any { return &event{node: n} }}
-	n.scheduler = newScheduler(n)
-
-	act := &Actor{
-		opts:         &actorOptions{kind: "queue", id: "1"},
-		pid:          "queue/1",
-		scheduler:    n.scheduler,
-		rw:           &sync.RWMutex{},
-		taskQueue:    queue.NewTasker(1, timeout),
-		messageQueue: queue.NewQueue[Context](size, timeout),
-		routes:       map[int32]RouteHandler{1: func(Context) {}},
+func actorRoundTrip(t testing.TB, kind Kind) func() {
+	var (
+		n = newTestNode(t)
+		k = testKind(t, n, "queue", 64, ignoreMessage)
+		c = &actorQueueCompletionContext{done: make(chan struct{}, 1)}
+	)
+	if err := k.AddEventHandler(cluster.Connect, func(Context) {}); err != nil {
+		t.Fatal(err)
 	}
-	act.events.Store(cluster.Connect, EventHandler(func(Context) {}))
-	act.state.Store(started)
-	n.scheduler.actors.Store(act.PID(), act)
-
-	stopped := make(chan struct{})
-	go func() {
-		act.dispatch()
-		close(stopped)
-	}()
-
-	tb.Cleanup(func() {
-		act.Destroy()
-
-		select {
-		case <-stopped:
-		case <-time.After(2 * time.Second):
-			tb.Error("the actor dispatcher did not stop")
+	setWorking(n)
+	a := testActor(t, k, 1)
+	write := func() {
+		if kind == Event {
+			e := n.evtPool.Get().(*event)
+			e.event, e.ctx = cluster.Connect, context.Background()
+			c.actorQueueBaseContext = e
+		} else {
+			r := n.reqPool.Get().(*request)
+			r.route, r.ctx, r.method = 1, context.Background(), k.methods[1]
+			c.actorQueueBaseContext = r
 		}
-	})
-
-	return act, n
-}
-
-// actorQueueContext obtains a real request or event from the node's pool.
-func actorQueueContext(n *Node, kind Kind) Context {
-	if kind == Event {
-		ctx := n.evtPool.Get().(*event)
-		ctx.event = cluster.Connect
-		return ctx
+		if err := a.send(c, false); err != nil {
+			t.Fatal(err)
+		}
+		<-c.done
 	}
-
-	ctx := n.reqPool.Get().(*request)
-	ctx.route = 1
-	return ctx
+	for range 128 {
+		write()
+	}
+	return write
 }
 
-// TestActorQueueSequentialWritesDoNotAllocateTimers verifies that an empty actor queue does not
-// enter the timeout path because of messages it has already consumed.
 func TestActorQueueSequentialWritesDoNotAllocateTimers(t *testing.T) {
-	tests := []struct {
-		name string
-		kind Kind
-	}{
-		{name: "request", kind: Request},
-		{name: "event", kind: Event},
+	for _, kind := range []Kind{Request, Event} {
+		write := actorRoundTrip(t, kind)
+		if allocs := testing.AllocsPerRun(256, write); allocs >= 1 {
+			t.Fatalf("每次投递分配 %.2f 个对象", allocs)
+		}
 	}
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			const capacity = 2048
-			act, n := newActorQueueFixture(t, capacity, time.Second)
-
-			done := make(chan struct{}, 1)
-			ctx := &actorQueueCompletionContext{done: done}
-			deadline := time.NewTimer(10 * time.Second)
-			t.Cleanup(func() { deadline.Stop() })
-			write := func() {
-				ctx.actorQueueBaseContext = actorQueueContext(n, tt.kind)
-				if err := act.Next(ctx); err != nil {
-					ctx.actorQueueBaseContext.release()
-					t.Fatalf("write failed: %v", err)
-				}
-
-				select {
-				case <-done:
-				case <-deadline.C:
-					t.Fatal("the actor did not recycle the context")
-				}
-			}
-
-			for range 2 * capacity {
+func BenchmarkActorQueueRoundTrip(b *testing.B) {
+	for name, kind := range map[string]Kind{"request": Request, "event": Event} {
+		b.Run(name, func(b *testing.B) {
+			write := actorRoundTrip(b, kind)
+			b.ReportAllocs()
+			for b.Loop() {
 				write()
-			}
-			allocs := testing.AllocsPerRun(256, write)
-			// Pool replenishment may allocate occasionally; a timer on every write allocates
-			// multiple objects per operation and must not be hidden by that allowance.
-			if allocs >= 1 {
-				t.Fatalf("writes to a drained queue allocate %.2f objects per operation", allocs)
 			}
 		})
 	}
 }
 
-// TestActorQueueFullWriteTimeout verifies that releasing consumed capacity preserves timeouts
-// for a genuinely full queue and that a failed write does not prevent later delivery.
-func TestActorQueueFullWriteTimeout(t *testing.T) {
-	const capacity = 2
-	act, n := newActorQueueFixture(t, capacity, 20*time.Millisecond)
-	entered := make(chan struct{})
-	resume := make(chan struct{})
-	var resumeOnce sync.Once
-	t.Cleanup(func() { resumeOnce.Do(func() { close(resume) }) })
-	var calls atomic.Int32
-	act.routes[1] = func(Context) {
-		if calls.Add(1) == 1 {
-			close(entered)
-			<-resume
-		}
-	}
-
-	done := make(chan struct{}, capacity+2)
-	write := func(kind Kind) error {
-		ctx := &actorQueueCompletionContext{actorQueueBaseContext: actorQueueContext(n, kind), done: done}
-		if err := act.Next(ctx); err != nil {
-			ctx.actorQueueBaseContext.release()
-			return err
-		}
-		return nil
-	}
-
-	if err := write(Request); err != nil {
-		t.Fatalf("initial write failed: %v", err)
-	}
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the first handler did not start")
-	}
-	for range capacity {
-		if err := write(Event); err != nil {
-			t.Fatalf("filling the queue failed: %v", err)
-		}
-	}
-	if err := write(Request); !errors.Is(err, errors.ErrWriteTimeout) {
-		t.Fatalf("a full queue must report ErrWriteTimeout, got %v", err)
-	}
-
-	resumeOnce.Do(func() { close(resume) })
-	for range capacity + 1 {
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("queued messages did not complete after resuming the actor")
-		}
-	}
-	if err := write(Request); err != nil {
-		t.Fatalf("delivery after a write timeout failed: %v", err)
-	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the actor did not process the final request")
-	}
-	if calls.Load() != 2 {
-		t.Fatalf("expected two successful requests, got %d", calls.Load())
-	}
+// 等待者进入慢路径时才读取 Done，测试不靠 sleep 猜测写者是否已经阻塞。
+type waitingContext struct {
+	context.Context
+	waiting chan struct{}
 }
 
-// BenchmarkActorQueueRoundTrip measures steady actor queue costs after historical traffic has
-// exceeded its capacity, using real pooled request and event contexts.
-func BenchmarkActorQueueRoundTrip(b *testing.B) {
-	for _, kind := range []Kind{Request, Event} {
-		name := "request"
-		if kind == Event {
-			name = "event"
-		}
-		b.Run(name, func(b *testing.B) {
-			const capacity = 64
-			act, n := newActorQueueFixture(b, capacity, time.Second)
-			done := make(chan struct{}, 1)
-			ctx := &actorQueueCompletionContext{done: done}
-			write := func() {
-				ctx.actorQueueBaseContext = actorQueueContext(n, kind)
-				if err := act.Next(ctx); err != nil {
-					ctx.actorQueueBaseContext.release()
-					b.Fatalf("write failed: %v", err)
+func (w waitingContext) Done() <-chan struct{} {
+	select {
+	case w.waiting <- struct{}{}:
+	default:
+	}
+	return w.Context.Done()
+}
+
+func TestActorQueueFullWriteTimeout(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		t.Run(map[bool]string{false: "取消", true: "停止"}[stop], func(t *testing.T) {
+			var (
+				n       = newTestNode(t)
+				start   = make(chan struct{})
+				resume  = make(chan struct{})
+				waiting = make(chan struct{}, 1)
+				sent    = make(chan error, 1)
+				results = make(chan ActorResult, 3)
+				k       = testKind(t, n, "role", 1, func(c Context, input any) ([]byte, error) {
+					if input == "first" {
+						close(start)
+						<-resume
+					}
+					return nil, nil
+				})
+			)
+			setWorking(n)
+			a := testActor(t, k, 1)
+			send := func(ctx context.Context, input string) error {
+				return a.Submit(ctx, 1, 1, input, func(r ActorResult) { results <- r })
+			}
+			if err := send(t.Context(), "first"); err != nil {
+				t.Fatal(err)
+			}
+			waitActorReplyRegression(t, start)
+			if err := send(t.Context(), "second"); err != nil {
+				t.Fatal(err)
+			}
+			if err := send(context.Background(), "no-deadline"); !errors.Is(err, errors.ErrActorMailboxFull) {
+				t.Fatal(err)
+			}
+			timeout, finish := context.WithTimeout(t.Context(), time.Millisecond)
+			err := send(timeout, "timeout")
+			finish()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			go func() { sent <- send(waitingContext{ctx, waiting}, "waiting") }()
+			waitActorReplyRegression(t, waiting)
+			want := context.Canceled
+			if stop {
+				a.RequestStop()
+				want = errors.ErrActorNotStarted
+			} else {
+				cancel()
+			}
+			if err := waitActorReplyRegression(t, sent); !errors.Is(err, want) {
+				t.Fatal(err)
+			}
+			close(resume)
+			if r := waitActorReplyRegression(t, results); r.State != ActorReturned {
+				t.Fatal(r)
+			}
+			r := waitActorReplyRegression(t, results)
+			if stop && r.State != ActorSkipped || !stop && r.State != ActorReturned {
+				t.Fatal(r)
+			}
+			if !stop {
+				if err := send(t.Context(), "again"); err != nil {
+					t.Fatal(err)
 				}
-				<-done
+				if r := waitActorReplyRegression(t, results); r.State != ActorReturned {
+					t.Fatal(r)
+				}
 			}
-			for range 2 * capacity {
-				write()
-			}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				write()
+			a.RequestStop()
+			waitActorReplyRegression(t, a.Done())
+			if len(results) != 0 {
+				t.Fatal("拒绝后重复完成")
 			}
 		})
 	}

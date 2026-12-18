@@ -30,7 +30,6 @@ func TestRequestGetters(t *testing.T) {
 	r := &request{
 		gid:   "gate-1",
 		nid:   "node-2",
-		pid:   "room/1",
 		cid:   11,
 		uid:   22,
 		seq:   33,
@@ -175,7 +174,7 @@ func TestRequestDeferAndCancel(t *testing.T) {
 		r.Defer(func() { order = append(order, 2) })
 		r.Defer(func() { order = append(order, 3) }, true)
 
-		r.compareVersionExecDefer(r.loadVersion())
+		r.execDefer()
 
 		if len(order) != 3 || order[0] != 2 || order[1] != 1 || order[2] != 3 {
 			t.Fatalf("unexpected defer order: %v", order)
@@ -187,7 +186,7 @@ func TestRequestDeferAndCancel(t *testing.T) {
 		var called atomic.Int32
 		r.Defer(func() { called.Add(1) })
 		r.Cancel()
-		r.compareVersionExecDefer(r.loadVersion())
+		r.execDefer()
 
 		if called.Load() != 0 {
 			t.Fatal("cancelled defer should not run")
@@ -200,7 +199,7 @@ func TestRequestCloneBasic(t *testing.T) {
 	n, r := newWorkingRequest(t)
 	r.gid = "gate-1"
 	r.nid = "node-2"
-	r.pid = "room/1"
+	r.sender = &Actor{}
 	r.cid = 5
 	r.uid = 6
 	r.seq = 7
@@ -209,16 +208,16 @@ func TestRequestCloneBasic(t *testing.T) {
 	r.plaintext = []byte("plain")
 
 	act := &Actor{}
-	r.actor.Store(act)
+	r.actor = act
 
 	c := r.Clone().(*request)
-	if c.gid != "gate-1" || c.nid != "node-2" || c.pid != "room/1" {
+	if c.gid != "gate-1" || c.nid != "node-2" || c.sender != r.sender {
 		t.Fatalf("unexpected clone ids: %+v", c)
 	}
 	if c.cid != 5 || c.uid != 6 || c.seq != 7 || c.route != 8 {
 		t.Fatalf("unexpected clone numbers: %+v", c)
 	}
-	if c.actor.Load() != act {
+	if c.Actor() != act {
 		t.Fatal("the actor should be carried over to the clone")
 	}
 	if string(c.message.([]byte)) != "hello" {
@@ -441,62 +440,16 @@ func TestRequestSubscribe(t *testing.T) {
 	})
 }
 
-// TestRequestActorHelpers verifies the actor helpers of a request.
-func TestRequestActorHelpers(t *testing.T) {
-	n, r := newWorkingRequest(t)
-	registerTestActor(n.scheduler, "room", "1")
-	r.uid = 100
-
-	if err := r.BindActor("room", "1"); err != nil {
-		t.Fatalf("bind actor failed: %v", err)
-	}
-	if _, ok := r.Actor("room", "1"); !ok {
-		t.Fatal("actor should exist")
-	}
-
-	r.UnbindActor("room")
-
-	if r.Kill("missing", "1") {
-		t.Fatal("killing a missing actor should return false")
-	}
-
-	if _, err := r.Spawn(nil); !errors.Is(err, errors.ErrInvalidArgument) {
-		t.Fatalf("expect ErrInvalidArgument, got %v", err)
-	}
-}
-
-// TestRequestInvoke verifies the invoke helper for both the global and the actor scope.
+// Node 层的函数任务、定时器仍通过 Proxy 提交。
 func TestRequestInvoke(t *testing.T) {
 	t.Run("global", func(t *testing.T) {
 		_, r := newWorkingRequest(t)
 
-		if err := r.Invoke(func() {}); err != nil {
+		if err := r.Proxy().Invoke(func() {}); err != nil {
 			t.Fatalf("invoke failed: %v", err)
 		}
 	})
 
-	t.Run("actor", func(t *testing.T) {
-		n, r := newWorkingRequest(t)
-
-		act, err := n.Proxy().Spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("1"))
-		if err != nil {
-			t.Fatalf("spawn failed: %v", err)
-		}
-		t.Cleanup(func() { act.Destroy() })
-
-		r.actor.Store(act)
-
-		done := make(chan struct{})
-		if err := r.Invoke(func() { close(done) }, true); err != nil {
-			t.Fatalf("invoke failed: %v", err)
-		}
-
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("actor invoke should be executed")
-		}
-	})
 }
 
 // TestRequestAfterFunc verifies the delayed call helpers.
@@ -505,7 +458,7 @@ func TestRequestAfterFunc(t *testing.T) {
 		_, r := newWorkingRequest(t)
 
 		done := make(chan struct{})
-		timer, err := r.AfterFunc(10*time.Millisecond, func() { close(done) })
+		timer, err := r.Proxy().AfterFunc(10*time.Millisecond, func() { close(done) })
 		if err != nil {
 			t.Fatalf("after func failed: %v", err)
 		}
@@ -523,32 +476,11 @@ func TestRequestAfterFunc(t *testing.T) {
 	t.Run("global after invoke", func(t *testing.T) {
 		_, r := newWorkingRequest(t)
 
-		if _, err := r.AfterInvoke(time.Millisecond, func() {}); err != nil {
+		if _, err := r.Proxy().AfterInvoke(time.Millisecond, func() {}); err != nil {
 			t.Fatalf("after invoke failed: %v", err)
 		}
 	})
 
-	t.Run("actor", func(t *testing.T) {
-		n, r := newWorkingRequest(t)
-
-		act, err := n.Proxy().Spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("2"))
-		if err != nil {
-			t.Fatalf("spawn failed: %v", err)
-		}
-		t.Cleanup(func() { act.Destroy() })
-
-		r.actor.Store(act)
-
-		if _, err = r.AfterFunc(5*time.Millisecond, func() {}); err != nil {
-			t.Fatalf("actor after func failed: %v", err)
-		}
-		if _, err = r.AfterInvoke(5*time.Millisecond, func() {}); err != nil {
-			t.Fatalf("actor after invoke failed: %v", err)
-		}
-
-		// Let the delayed callbacks fire while the actor is still alive.
-		time.Sleep(50 * time.Millisecond)
-	})
 }
 
 // TestRequestGetIP verifies the client IP helper.
@@ -600,29 +532,20 @@ func TestRequestReply(t *testing.T) {
 		}
 	})
 
-	t.Run("from actor", func(t *testing.T) {
-		n, r := newWorkingRequest(t)
-
-		act, err := n.Proxy().Spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("3"))
-		if err != nil {
-			t.Fatalf("spawn failed: %v", err)
-		}
-		t.Cleanup(func() { act.Destroy() })
-
-		r.pid = act.PID()
-		r.uid = 100
-
-		if err = r.Reply(&cluster.Message{Route: 1}); err != nil {
-			t.Fatalf("reply failed: %v", err)
-		}
-	})
-
-	t.Run("from missing actor", func(t *testing.T) {
-		_, r := newWorkingRequest(t)
-		r.pid = "room/404"
-
+	t.Run("本地回复不追随后继", func(t *testing.T) {
+		n := newTestNode(t)
+		k := testKind(t, n, "room", 1, ignoreMessage)
+		setWorking(n)
+		old := testActor(t, k, 3)
+		r := &request{node: n, sender: old, uid: 100}
 		if err := r.Reply(&cluster.Message{Route: 1}); err != nil {
-			t.Fatalf("reply to a missing actor should be a no-op, got %v", err)
+			t.Fatal(err)
+		}
+		old.RequestStop()
+		waitActorReplyRegression(t, old.Done())
+		testActor(t, k, 3)
+		if err := r.Reply(&cluster.Message{Route: 1}); !errors.Is(err, errors.ErrActorNotStarted) {
+			t.Fatal(err)
 		}
 	})
 
@@ -701,91 +624,17 @@ func TestRequestNewMeshClient(t *testing.T) {
 	})
 }
 
-// TestRequestActorState verifies the actor state helpers.
-func TestRequestActorState(t *testing.T) {
-	r := &request{}
-	act := &Actor{}
-
-	if r.deleteActor(); r.actor.Load() != nil {
-		t.Fatal("actor should be nil")
-	}
-
-	r.storeActor(act)
-	if r.actor.Load() != act {
-		t.Fatal("actor should be stored")
-	}
-
-	r.deleteActor()
-	if r.actor.Load() != nil {
-		t.Fatal("actor should be cleared")
-	}
-}
-
-// TestRequestVersion verifies the version helpers.
-func TestRequestVersion(t *testing.T) {
-	r := &request{}
-
-	if r.loadVersion() != 0 {
-		t.Fatal("initial version should be zero")
-	}
-	if v := r.incrVersion(); v != 1 {
-		t.Fatalf("expect version 1, got %d", v)
-	}
-	if v := r.decrVersion(); v != 0 {
-		t.Fatalf("expect version 0, got %d", v)
-	}
-}
-
-// TestRequestDeferHelpers verifies the defer helper methods.
-func TestRequestDeferHelpers(t *testing.T) {
-	r := &request{}
-	r.Defer(func() {})
-
-	r.cancelDefer()
-	r.recoverDefer()
-	r.releaseDefer()
-}
-
-// TestRequestCompareVersionRecycle verifies the version-based recycling.
-func TestRequestCompareVersionRecycle(t *testing.T) {
-	n := newTestNode(t)
-
-	var post atomic.Int32
-	n.router.SetPostRouteHandler(func(ctx Context) { post.Add(1) })
-
-	setWorking(n)
-
-	r := n.reqPool.Get().(*request)
-	r.version.Store(5)
-	r.compareVersionRecycle(5)
-
-	if post.Load() != 1 {
-		t.Fatalf("expect post handler called once, got %d", post.Load())
-	}
-	if r.route != 0 {
-		t.Fatal("request should be recycled")
-	}
-
-	// A mismatched version must not recycle.
-	r2 := n.reqPool.Get().(*request)
-	r2.version.Store(7)
-	r2.compareVersionRecycle(8)
-
-	if r2.version.Load() != 7 {
-		t.Fatal("a mismatched version should not recycle")
-	}
-}
-
 // TestRequestRelease verifies releasing a request.
 func TestRequestRelease(t *testing.T) {
 	n := newTestNode(t)
 
 	buf := buffer.NewBytes([]byte("hello"))
-	r := &request{node: n, message: buf, ctx: context.Background(), chain: nil}
+	r := &request{node: n, message: buf, ctx: context.Background()}
+	r.enterActor(&Actor{})
 	r.Defer(func() {})
 	r.release()
 
-	if r.message != nil || r.cache != nil {
+	if r.message != nil || r.cache != nil || r.Actor() != nil {
 		t.Fatal("request should be fully reset")
 	}
 	if r.chain == nil {
@@ -808,7 +657,7 @@ func TestRequestInvokeOnShutNode(t *testing.T) {
 	n := newTestNode(t)
 	r := n.reqPool.Get().(*request)
 
-	if err := r.Invoke(func() {}); !errors.Is(err, errors.ErrNodeShutdown) {
+	if err := r.Proxy().Invoke(func() {}); !errors.Is(err, errors.ErrNodeShutdown) {
 		t.Fatalf("expect ErrNodeShutdown, got %v", err)
 	}
 }
@@ -818,10 +667,10 @@ func TestRequestAfterFuncOnShutNode(t *testing.T) {
 	n := newTestNode(t)
 	r := n.reqPool.Get().(*request)
 
-	if _, err := r.AfterFunc(time.Millisecond, func() {}); !errors.Is(err, errors.ErrNodeShutdown) {
+	if _, err := r.Proxy().AfterFunc(time.Millisecond, func() {}); !errors.Is(err, errors.ErrNodeShutdown) {
 		t.Fatalf("expect ErrNodeShutdown, got %v", err)
 	}
-	if _, err := r.AfterInvoke(time.Millisecond, func() {}); !errors.Is(err, errors.ErrNodeShutdown) {
+	if _, err := r.Proxy().AfterInvoke(time.Millisecond, func() {}); !errors.Is(err, errors.ErrNodeShutdown) {
 		t.Fatalf("expect ErrNodeShutdown, got %v", err)
 	}
 }
@@ -842,20 +691,4 @@ func TestRequestConcurrentClone(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-}
-
-// TestRequestUnbindActorAndKill verifies the actor cleanup helpers.
-func TestRequestUnbindActorAndKill(t *testing.T) {
-	n, r := newWorkingRequest(t)
-	act := registerTestActor(n.scheduler, "room", "9")
-	r.uid = 100
-
-	r.UnbindActor("room")
-
-	if _, ok := r.Actor("room", "9"); !ok {
-		t.Fatal("actor should still be registered")
-	}
-
-	_, _ = n.scheduler.remove("room", "9")
-	_ = act
 }

@@ -7,6 +7,7 @@ type MiddlewareHandler func(middleware *Middleware, ctx Context)
 //
 // It is used to intercept and process messages uniformly before and after the route handlers run.
 type Middleware struct {
+	owner        *contextOwner
 	index        int
 	middlewares  []MiddlewareHandler
 	routeHandler RouteHandler
@@ -26,15 +27,8 @@ func (m *Middleware) Skip(ctx Context, skip int) {
 		return
 	}
 
-	version := ctx.incrVersion()
-
-	ctx.recoverDefer()
-
-	defer func() {
-		ctx.compareVersionExecDefer(version)
-
-		ctx.compareVersionRecycle(version)
-	}()
+	// 同一条链共享持有记录，只有最内层未转交的阶段执行收尾。
+	defer m.owner.finish()
 
 	m.index += skip
 

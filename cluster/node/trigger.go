@@ -15,6 +15,7 @@ type EventHandler func(ctx Context)
 // Trigger is an event trigger.
 type Trigger struct {
 	node   *Node
+	owner  contextOwner
 	queue  *queue.Queue[*event]
 	events map[cluster.Event]EventHandler
 }
@@ -76,15 +77,11 @@ func (t *Trigger) handle(evt *event) {
 		return
 	}
 
-	version := evt.incrVersion()
-
+	t.owner.take(evt)
 	if handler, ok := t.events[evt.event]; ok {
 		safeCallContextHandler(handler, evt)
-
-		evt.compareVersionExecDefer(version)
 	}
-
-	evt.compareVersionRecycle(version)
+	t.owner.finish()
 }
 
 // addEventHandler adds an event handler for the given event type.

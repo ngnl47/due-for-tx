@@ -8,37 +8,33 @@ package node
 import (
 	"context"
 	"slices"
-	"sync/atomic"
-	"time"
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
-	"github.com/dobyte/due/v2/core/chains"
 	"github.com/dobyte/due/v2/encoding/json"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/log"
-	taskpool "github.com/dobyte/due/v2/task"
 	"github.com/dobyte/due/v2/transport"
 	"github.com/jinzhu/copier"
 )
 
 // request is a request context.
 type request struct {
+	contextState
 	node      *Node
-	ctx       context.Context       // Context
-	gid       string                // Source gateway ID
-	nid       string                // Source node ID
-	pid       string                // Source actor ID
-	cid       int64                 // Connection ID
-	uid       int64                 // User ID
-	seq       int32                 // Message sequence number
-	route     int32                 // Message route number
-	message   any                   // Message data
-	plaintext []byte                // Message plaintext
-	cache     []byte                // Serialized message cache, reused across clones to avoid re-serializing
-	version   atomic.Int32          // Version number
-	chain     *chains.Chain         // Call chain
-	actor     atomic.Pointer[Actor] // Current actor
+	ctx       context.Context // Context
+	gid       string          // Source gateway ID
+	nid       string          // Source node ID
+	sender    *Actor          // 本地回复只发给原实例
+	method    *actorMethod
+	complete  func(ActorResult)
+	cid       int64  // Connection ID
+	uid       int64  // User ID
+	seq       int32  // Message sequence number
+	route     int32  // Message route number
+	message   any    // Message data
+	plaintext []byte // Message plaintext
+	cache     []byte // Serialized message cache, reused across clones to avoid re-serializing
 }
 
 // GID returns the gateway ID.
@@ -130,39 +126,6 @@ func (r *request) decrypt(msg []byte) error {
 	return nil
 }
 
-// Defer adds a deferred call to the defer call chain.
-//
-// It behaves like the go defer statement but is scoped to the current handler function only, and it
-// is recommended over go defer. The difference is that the chain can be cancelled: calling Task or
-// Next cancels the chain automatically, and Cancel cancels it manually. bottom reports whether fn is
-// attached to the bottom of the chain instead of the top.
-func (r *request) Defer(fn func(), bottom ...bool) {
-	if r.chain == nil {
-		r.chain = chains.NewChain()
-	}
-
-	if len(bottom) > 0 && bottom[0] {
-		r.chain.AddToTail(fn)
-	} else {
-		r.chain.AddToHead(fn)
-	}
-}
-
-// Cancel cancels the defer call chain.
-func (r *request) Cancel() {
-	if r.chain != nil {
-		r.chain.Release()
-	}
-}
-
-// compareVersionExecDefer fires the head of the defer call chain when the given version is still
-// current.
-func (r *request) compareVersionExecDefer(version int32) {
-	if r.chain != nil && r.loadVersion() == version {
-		r.chain.FireHead()
-	}
-}
-
 // Clone clones the Context.
 func (r *request) Clone() Context {
 	c := r.node.reqPool.Get().(*request)
@@ -171,10 +134,11 @@ func (r *request) Clone() Context {
 	c.nid = r.nid
 	c.cid = r.cid
 	c.uid = r.uid
-	c.pid = r.pid
+	c.sender = r.sender
+	c.method = r.method
 	c.seq = r.seq
 	c.route = r.route
-	c.actor.Store(r.actor.Load())
+	c.actor = r.Actor()
 
 	switch m := r.message.(type) {
 	case buffer.Buffer:
@@ -214,41 +178,41 @@ func (r *request) Clone() Context {
 	return c
 }
 
-// Task submits a task.
-//
-// It is recommended over taskpool.Add and go func. Calling it cancels every function of the defer
-// call chain automatically.
-//
-// Task must be called at most once per context and must not be combined with Next. The task
-// shares the context object, which is recycled and has its fields cleared once the latest stage
-// finishes; overlapping stages would otherwise observe a cleared context.
+// Task 将当前上下文交给异步任务。
 func (r *request) Task(fn func(ctx Context)) {
-	if !r.node.doAddWait() {
-		return
-	}
-
-	version := r.incrVersion()
-
-	r.recoverDefer()
-
-	taskpool.Add(func() {
-		defer func() {
-			r.compareVersionExecDefer(version)
-
-			r.compareVersionRecycle(version)
-
-			r.node.doDoneWait()
-		}()
-
-		fn(r)
-	})
+	submitContextTask(r.node, r, fn)
 }
 
-// Next dispatches the message to the next stage.
-//
-// Calling it cancels every function of the defer call chain automatically.
+// Next 只查当前路由的既有目标。共享 Router 不等待激活或邮箱空位。
 func (r *request) Next() error {
-	return r.node.scheduler.dispatch(r)
+	if r.uid <= 0 {
+		return errors.ErrMissingDispatchStrategy
+	}
+	m := r.method
+	if m == nil || r.Actor() != nil {
+		return errors.ErrUnregisterRoute
+	}
+	var (
+		a   *Actor
+		err error
+	)
+	if m.bound {
+		a, err = m.kind.LookupBound(r.uid)
+	} else {
+		a, err = m.kind.Lookup(r.uid)
+	}
+	if err != nil {
+		return err
+	}
+	owner := r.swapOwner(nil)
+	if err = a.send(r, false); err != nil {
+		r.swapOwner(owner)
+		return err
+	}
+	if owner != nil {
+		owner.current = nil
+	}
+	return nil
 }
 
 // Proxy returns the proxy API.
@@ -369,67 +333,6 @@ func (r *request) Unsubscribe(channel string, uids ...int64) error {
 	}
 }
 
-// BindActor binds an actor.
-func (r *request) BindActor(kind, id string) error {
-	return r.node.scheduler.bindActor(r.uid, kind, id)
-}
-
-// UnbindActor unbinds an actor.
-func (r *request) UnbindActor(kind string) {
-	r.node.scheduler.unbindActor(r.uid, kind)
-}
-
-// Spawn creates a new actor.
-func (r *request) Spawn(creator Creator, opts ...ActorOption) (*Actor, error) {
-	return r.node.scheduler.spawn(creator, opts...)
-}
-
-// Kill kills an existing actor.
-func (r *request) Kill(kind, id string) bool {
-	return r.node.scheduler.kill(kind, id)
-}
-
-// Actor returns an actor.
-func (r *request) Actor(kind, id string) (*Actor, bool) {
-	return r.node.scheduler.load(kind, id)
-}
-
-// Invoke calls a function in a thread-safe way.
-//
-// In a global handler the context delegates to [Proxy.Invoke], and in an actor handler it delegates
-// to [Actor.Invoke]. isBlock reports whether the call blocks; it does not block by default.
-func (r *request) Invoke(fn func(), isBlock ...bool) error {
-	if actor := r.actor.Load(); actor != nil {
-		return actor.Invoke(fn, isBlock...)
-	} else {
-		return r.node.proxy.Invoke(fn, isBlock...)
-	}
-}
-
-// AfterFunc schedules a delayed call and is used the same way as [time.AfterFunc].
-//
-// In a global handler the context delegates to [Proxy.AfterFunc], and in an actor handler it
-// delegates to [Actor.AfterFunc].
-func (r *request) AfterFunc(d time.Duration, f func()) (*Timer, error) {
-	if actor := r.actor.Load(); actor != nil {
-		return actor.AfterFunc(d, f)
-	} else {
-		return r.node.proxy.AfterFunc(d, f)
-	}
-}
-
-// AfterInvoke schedules a thread-safe delayed call.
-//
-// In a global handler the context delegates to [Proxy.AfterInvoke], and in an actor handler it
-// delegates to [Actor.AfterInvoke].
-func (r *request) AfterInvoke(d time.Duration, f func()) (*Timer, error) {
-	if actor := r.actor.Load(); actor != nil {
-		return actor.AfterInvoke(d, f)
-	} else {
-		return r.node.proxy.AfterInvoke(d, f)
-	}
-}
-
 // GetIP returns the client IP.
 func (r *request) GetIP() (string, error) {
 	if r.gid == "" {
@@ -458,12 +361,8 @@ func (r *request) Reply(message *cluster.Message) error {
 			Target:  r.cid,
 			Message: message,
 		})
-	case r.pid != "": // From an actor
-		if actor, ok := r.node.scheduler.doLoad(r.pid); ok {
-			return actor.Deliver(r.uid, message)
-		}
-
-		return nil
+	case r.sender != nil:
+		return r.sender.Deliver(r.uid, message)
 	case r.nid != "": // From another node
 		if r.nid == r.node.opts.id {
 			return nil
@@ -513,69 +412,15 @@ func (r *request) NewMeshClient(target string) (transport.Client, error) {
 	return r.node.proxy.NewMeshClient(target)
 }
 
-// storeActor stores the current actor.
-func (r *request) storeActor(actor *Actor) {
-	r.actor.Store(actor)
-}
-
-// deleteActor clears the current actor.
-func (r *request) deleteActor() {
-	r.actor.Store(nil)
-}
-
-// incrVersion increments the version number.
-func (r *request) incrVersion() int32 {
-	return r.version.Add(1)
-}
-
-// decrVersion decrements the version number.
-func (r *request) decrVersion() int32 {
-	return r.version.Add(-1)
-}
-
-// loadVersion returns the version number.
-func (r *request) loadVersion() int32 {
-	return r.version.Load()
-}
-
-// cancelDefer cancels the defer call chain.
-func (r *request) cancelDefer() {
-	if r.chain != nil {
-		r.chain.Cancel()
+// recycle 仅由最后一个持有者调用。未入队的消息由提交方直接 release。
+func (r *request) recycle() {
+	if handler := r.node.router.postRouteHandler; handler != nil {
+		safeCallContextHandler(handler, r)
 	}
+	r.release()
 }
 
-// recoverDefer recovers the defer call chain.
-func (r *request) recoverDefer() {
-	if r.chain != nil {
-		r.chain.Recover()
-	}
-}
-
-// releaseDefer releases the defer call chain.
-func (r *request) releaseDefer() {
-	if r.chain != nil {
-		r.chain.Release()
-	}
-}
-
-// compareVersionRecycle recycles the request object after comparing the version number.
-func (r *request) compareVersionRecycle(version int32) {
-	if r.version.CompareAndSwap(version, 0) {
-		if r.node.router.postRouteHandler != nil {
-			safeCallContextHandler(r.node.router.postRouteHandler, r)
-		}
-
-		r.release()
-	}
-}
-
-// release releases the request object.
-//
-// The version is already zero here: compareVersionRecycle resets it through the successful
-// compare-and-swap, and the enqueue paths that release an unhandled request either never
-// increment it or decrement it again on failure. The chain object is retained for reuse by the
-// next pooled request.
+// release 清空请求并归还对象池，保留空链供下次使用。
 func (r *request) release() {
 	if b, ok := r.message.(buffer.Buffer); ok {
 		b.Release()
@@ -585,18 +430,18 @@ func (r *request) release() {
 	r.gid = ""
 	r.cid = 0
 	r.uid = 0
-	r.pid = ""
+	r.sender = nil
+	r.method = nil
+	r.complete = nil
 	r.nid = ""
 	r.seq = 0
 	r.route = 0
 	r.message = nil
 	r.plaintext = nil
 	r.cache = nil
-	r.actor.Store(nil)
+	r.actor = nil
 
-	if r.chain != nil {
-		r.chain.Release()
-	}
+	r.Cancel()
 
 	r.node.reqPool.Put(r)
 }

@@ -2,446 +2,233 @@ package node
 
 import (
 	"context"
+	"log/slog"
 	"sync"
-	"sync/atomic"
-	"time"
 
 	"github.com/dobyte/due/v2/cluster"
-	"github.com/dobyte/due/v2/core/queue"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/utils/xcall"
-	"github.com/petermattis/goid"
 )
 
-// Creator is the function that creates an actor processor.
-type Creator func(actor *Actor, args ...any) Processor
-
-// The states of an [Actor].
-//
-// An actor is stored as [started] at creation time (see [Scheduler.spawn]), so there is no
-// unstarted state; the zero value merely reports "not started" for a bare Actor value.
-const (
-	started   int32 = iota + 1 // started: the actor is running
-	destroyed                  // destroyed: the actor has been destroyed
-)
-
-// Actor is an actor model.
-//
-// An actor owns an independent message queue and task queue, which keeps its internal processing
-// thread-safe.
+// Actor 表示本节点一次激活。句柄可脱离当前请求持有，不跟随同 ID 的后继。
 type Actor struct {
-	opts                *actorOptions          // Actor options
-	pid                 string                 // Unique identifier (Kind/ID), cached at creation time to avoid repeated concatenation
-	scheduler           *Scheduler             // Scheduler
-	state               atomic.Int32           // Actor state
-	routes              map[int32]RouteHandler // Route handlers
-	events              sync.Map               // Event handlers
-	defaultRouteHandler RouteHandler           // Default route handler
-	processor           Processor              // Processor
-	rw                  *sync.RWMutex          // Read-write lock
-	taskQueue           *queue.Tasker          // Task queue
-	messageQueue        *queue.Queue[Context]  // Message queue
-	binds               sync.Map               // Bound users
-	registered          atomic.Bool            // Whether the actor has been registered in the scheduler's kind reference count
-	dispatchGoid        atomic.Int64           // Goroutine ID of the dispatcher
+	kind    *ActorKind
+	id      int64
+	mailbox chan Context
+	stop    chan struct{}
+	done    chan struct{}
+	once    sync.Once
+	writers sync.RWMutex
+	owner   contextOwner
+	members map[int64]struct{} // 仅显式绑定时分配，由 Kind 锁保护
 }
 
-// ID returns the actor ID.
-func (a *Actor) ID() string {
-	return a.opts.id
-}
+// ID 返回目标实体 ID。玩家 UID 由消息单独携带。
+func (a *Actor) ID() int64 { return a.id }
 
-// PID returns the unique identifier of the actor.
-//
-// The identifier is composed of the kind and the ID and is used to globally locate the actor.
-func (a *Actor) PID() string {
-	return a.pid
-}
+// Kind 返回启动前登记的类型名。
+func (a *Actor) Kind() string { return a.kind.name }
 
-// Kind returns the actor kind.
-func (a *Actor) Kind() string {
-	return a.opts.kind
-}
-
-// Processor returns the processor of the actor.
-//
-// It reports nil when the actor has been destroyed.
-func (a *Actor) Processor() Processor {
-	a.rw.RLock()
-	processor := a.processor
-	a.rw.RUnlock()
-
-	return processor
-}
-
-// Spawn derives a new actor from the actor.
-//
-// creator creates the processor of the new actor and opts configures it. It reports an error when
-// an actor with the same kind and ID already exists or when creation fails.
-func (a *Actor) Spawn(creator Creator, opts ...ActorOption) (*Actor, error) {
-	return a.scheduler.spawn(creator, opts...)
-}
-
-// Proxy returns the node proxy.
-func (a *Actor) Proxy() *Proxy {
-	return a.scheduler.node.proxy
-}
-
-// Invoke calls f in a thread-safe manner inside the actor.
-//
-// The call is written to the actor's task queue and executed serially; in blocking mode (wait is
-// true) it waits for the function to complete and by default it does not wait. A synchronous call
-// made from the actor's own dispatcher goroutine is executed directly, avoiding a deadlock caused
-// by waiting on the queue the caller is running in. Do not wait synchronously across queues in the
-// dispatch chain, for example an actor task that waits synchronously for a node task while that
-// node task waits synchronously for an actor task; the mutual wait forms a cross-queue circular
-// wait deadlock.
-func (a *Actor) Invoke(f func(), wait ...bool) error {
-	if !a.started() {
-		return errors.ErrActorNotStarted
-	}
-
-	if len(wait) > 0 && wait[0] && a.dispatchGoid.Load() == goid.Get() {
-		xcall.Call(f)
-	} else {
-		a.rw.RLock()
-		wg, err := a.taskQueue.Commit(f, wait...)
-		a.rw.RUnlock()
-
-		if err != nil {
-			return err
-		}
-
-		if wg != nil {
-			wg.Wait()
-		}
-	}
-
-	return nil
-}
-
-// AfterFunc schedules f to run after d, matching the semantics of [time.AfterFunc]. The returned
-// [Timer] can be cancelled with Timer.Stop.
-func (a *Actor) AfterFunc(d time.Duration, f func()) (*Timer, error) {
-	if !a.started() {
-		return nil, errors.ErrActorNotStarted
-	}
-
-	timer := time.AfterFunc(d, func() {
-		if a.started() {
-			xcall.Call(f)
-		} else {
-			log.Warnf("actor %s exec task failed, err: %v", a.PID(), errors.ErrActorNotStarted)
-		}
+// RequestStop 只发出本代停止信号，首次返回 true。允许在本 Actor 内调用，不占用邮箱。
+func (a *Actor) RequestStop() (first bool) {
+	a.once.Do(func() {
+		close(a.stop)
+		first = true
 	})
-
-	return &Timer{timer: timer}, nil
+	return
 }
 
-// AfterInvoke schedules f to run after d in a thread-safe manner.
-//
-// After the delay, f is executed serially through the task queue, which keeps the actor
-// thread-safe. The returned [Timer] can be cancelled with Timer.Stop.
-func (a *Actor) AfterInvoke(d time.Duration, f func()) (*Timer, error) {
-	if !a.started() {
-		return nil, errors.ErrActorNotStarted
-	}
+// Done 在本代完成执行、丢弃结算并归还 Node 计数后关闭。当前 Handler 不可等待自己退出。
+func (a *Actor) Done() <-chan struct{} { return a.done }
 
-	timer := time.AfterFunc(d, func() {
-		var err error
-
-		a.rw.RLock()
-		if a.started() {
-			_, err = a.taskQueue.Commit(f)
-		} else {
-			err = errors.ErrActorNotStarted
-		}
-		a.rw.RUnlock()
-
-		if err != nil {
-			log.Warnf("actor %s exec task failed, err: %v", a.PID(), err)
-		}
-	})
-
-	return &Timer{timer: timer}, nil
-}
-
-// SetDefaultRouteHandler sets the default route handler, which handles every route that has not
-// been registered. It does nothing when the actor is not started.
-func (a *Actor) SetDefaultRouteHandler(handler RouteHandler) {
-	a.rw.RLock()
-	defer a.rw.RUnlock()
-
-	if a.state.Load() != started {
-		return
-	}
-
-	if _, err := a.taskQueue.Commit(func() {
-		if a.started() {
-			a.defaultRouteHandler = handler
-		}
-	}); err != nil {
-		log.Warnf("set default route handler failed, err: %v", err)
-	}
-}
-
-// AddRouteHandler registers handler for the given route. It does nothing when the actor is not
-// started.
-func (a *Actor) AddRouteHandler(route int32, handler RouteHandler) {
-	a.rw.RLock()
-	defer a.rw.RUnlock()
-
-	if a.state.Load() != started {
-		return
-	}
-
-	if _, err := a.taskQueue.Commit(func() {
-		if a.started() {
-			a.routes[route] = handler
-
-			if a.opts.dispatch {
-				// Serialized against releaseKind by the scheduler's read lock; when the kind
-				// entity is gone (the actor is being destroyed as the last of its kind), the
-				// registration is skipped so that no dangling route mapping is left behind.
-				a.scheduler.rw.RLock()
-				if val, ok := a.scheduler.kinds.Load(a.Kind()); ok {
-					a.scheduler.routes.Store(route, a.Kind())
-					val.(*kindEntity).routes.Store(route, struct{}{})
-				}
-				a.scheduler.rw.RUnlock()
-			}
-		}
-	}); err != nil {
-		log.Warnf("add route handler %d failed, err: %v", route, err)
-	}
-}
-
-// AddEventHandler registers handler for the given event. It does nothing when the actor is not
-// started.
-func (a *Actor) AddEventHandler(event cluster.Event, handler EventHandler) {
-	a.rw.RLock()
-	defer a.rw.RUnlock()
-
-	if a.state.Load() != started {
-		return
-	}
-
-	if _, err := a.taskQueue.Commit(func() {
-		// The read lock serializes the registration with destroy, which takes the write lock before
-		// removing the actor from the event index. A registration that passed the started check is
-		// therefore always visible to the removal.
-		a.rw.RLock()
-		if a.started() {
-			a.events.Store(event, handler)
-
-			if a.opts.dispatch {
-				a.scheduler.subscribeEvent(event, a)
-			}
-		}
-		a.rw.RUnlock()
-	}); err != nil {
-		log.Warnf("add event handler %s failed, err: %v", event, err)
-	}
-}
-
-// Next delivers ctx to the actor for processing.
-//
-// The context is written to the actor's message queue and processed serially. It reports an error
-// when the actor has not been started or when enqueuing the message fails.
-func (a *Actor) Next(ctx Context) error {
-	a.rw.RLock()
-
-	if a.state.Load() != started {
-		a.rw.RUnlock()
-		return errors.ErrActorNotStarted
-	}
-
-	ctx.storeActor(a)
-	ctx.incrVersion()
-	ctx.cancelDefer()
-
-	if err := a.messageQueue.Write(ctx); err != nil {
-		ctx.deleteActor()
-		ctx.decrVersion()
-		ctx.recoverDefer()
-		a.rw.RUnlock()
-		return err
-	}
-
-	a.rw.RUnlock()
-
-	return nil
-}
-
-// Deliver delivers message to the current actor for the given user.
-//
-// The delivered message originates from the local node and has no source actor.
-//
-// It reports an error when packing the message or delivering it fails.
-func (a *Actor) Deliver(uid int64, message *cluster.Message) error {
-	buf, err := a.scheduler.node.proxy.PackBuffer(message.Data)
-	if err != nil {
-		return err
-	}
-
-	req := a.scheduler.node.reqPool.Get().(*request)
-	req.nid = a.scheduler.node.opts.id
-	req.pid = ""
-	req.uid = uid
-	req.seq = message.Seq
-	req.route = message.Route
-	req.message = buf
-
-	if a.scheduler.node.opts.ctxFunc != nil {
-		req.ctx = a.scheduler.node.opts.ctxFunc()
-	} else {
-		req.ctx = context.Background()
-	}
-
-	if err := a.Next(req); err != nil {
-		req.release()
-		return err
-	}
-
-	return nil
-}
-
-// Push pushes message to the local node queue for the given user.
-//
-// It reports an error when packing the message fails.
-func (a *Actor) Push(uid int64, message *cluster.Message) error {
-	buf, err := a.scheduler.node.proxy.PackBuffer(message.Data)
-	if err != nil {
-		return err
-	}
-
-	return a.scheduler.node.router.deliver("", a.scheduler.node.opts.id, a.PID(), 0, uid, message.Seq, message.Route, buf)
-}
-
-// Destroy destroys the actor. It reports false when the actor does not exist or has already been
-// destroyed.
-//
-// It shares the implementation of [Scheduler.kill]: the actor is removed from the scheduler
-// before being destroyed, so that exactly one of the concurrent Destroy/kill callers reports
-// success.
-func (a *Actor) Destroy() bool {
-	return a.scheduler.kill(a.Kind(), a.ID())
-}
-
-// destroy destroys the actor.
-//
-// It unbinds all users, closes the task and message queues, releases the residual messages in the
-// queues and invokes the processor's Destroy method. It reports false when the actor is not in the
-// started state.
-func (a *Actor) destroy() bool {
-	if !a.state.CompareAndSwap(started, destroyed) {
+func (a *Actor) stopped() bool {
+	select {
+	case <-a.stop:
+		return true
+	default:
 		return false
 	}
-
-	if a.opts.dispatch && a.registered.Load() {
-		a.scheduler.releaseKind(a.Kind())
-	}
-
-	a.scheduler.unbindAllActor(a)
-
-	a.rw.Lock()
-	processor := a.processor
-	a.processor = nil
-	a.taskQueue.Close()
-	a.messageQueue.Close()
-	a.rw.Unlock()
-
-	// Remove the actor from the event index after the task queue has been closed: a registration
-	// that is still in flight holds the read lock and has completed before the write lock above was
-	// acquired, so no subscription is left behind or re-added afterwards.
-	if a.opts.dispatch {
-		a.scheduler.unsubscribeEvents(a)
-	}
-
-	// Release all tasks left in the task queue.
-	a.taskQueue.Clean()
-
-	// Release all messages left in the message queue.
-	a.messageQueue.Clean(func(ctx Context) { ctx.release() })
-
-	if processor != nil {
-		xcall.Call(processor.Destroy)
-	}
-
-	if a.opts.wait {
-		a.scheduler.node.doDoneWait()
-	}
-
-	return true
 }
 
-// bindUser binds the user with the given uid to the actor.
-func (a *Actor) bindUser(uid int64) {
-	a.binds.Store(uid, struct{}{})
+func (a *Actor) active() bool { return !a.stopped() && a.kind.node.actorAdmission(true) == nil }
+
+// send 成功写入即交出所有权。停止和取消与写入重叠时，不能在成功后改判拒绝。
+// Router、普通投递只尝试一次。独立调用仅在已有操作期限内等待空位。
+func (a *Actor) send(c Context, wait bool) error {
+	a.writers.RLock()
+	defer a.writers.RUnlock()
+	if !a.active() {
+		return errors.ErrActorNotStarted
+	}
+	ctx := c.Context()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case a.mailbox <- c:
+		return nil
+	default:
+	}
+	if !wait {
+		return errors.ErrActorMailboxFull
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		return errors.ErrActorMailboxFull
+	}
+	select {
+	case a.mailbox <- c:
+		return nil
+	case <-a.stop:
+		return errors.ErrActorNotStarted
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
-// unbindUser unbinds the user with the given uid. It reports whether the user was bound to the
-// actor.
-func (a *Actor) unbindUser(uid int64) bool {
-	_, ok := a.binds.LoadAndDelete(uid)
-	return ok
-}
-
-// dispatch dispatches messages and tasks.
-//
-// It loops over the message queue and the task queue, handling event or route messages and tasks
-// respectively, and exits when the queues are closed.
+// dispatch 独占执行和清队。通过开工检查后允许收尾，停止不打断已开始的处理。
 func (a *Actor) dispatch() {
-	a.dispatchGoid.Store(goid.Get())
-
-	for {
+	a.debugLifecycle("ready")
+	for !a.stopped() {
 		select {
-		case ctx, ok := <-a.messageQueue.Read():
-			if !ok {
-				return
-			}
-
-			a.messageQueue.Done(false)
-
-			version := ctx.loadVersion()
-
-			if a.started() {
-				ctx.releaseDefer()
-
-				if ctx.Kind() == Event {
-					if v, ok := a.events.Load(ctx.Event()); ok {
-						if handler, ok := v.(EventHandler); ok {
-							safeCallContextHandler(handler, ctx)
-
-							ctx.compareVersionExecDefer(version)
-						}
-					}
-				} else {
-					if handler, ok := a.routes[ctx.Route()]; ok {
-						safeCallContextHandler(handler, ctx)
-
-						ctx.compareVersionExecDefer(version)
-					} else if a.defaultRouteHandler != nil {
-						safeCallContextHandler(a.defaultRouteHandler, ctx)
-
-						ctx.compareVersionExecDefer(version)
-					}
-				}
-			}
-
-			ctx.compareVersionRecycle(version)
-		case task, ok := <-a.taskQueue.Read():
-			if !ok {
-				return
-			}
-
-			a.taskQueue.Handle(task, a.started())
+		case <-a.stop:
+		case c := <-a.mailbox:
+			a.consume(c, a.active())
 		}
 	}
+	// stop 已唤醒等待者。等最后一位在途写者离开后才封闭邮箱，不在锁内执行回调。
+	a.writers.Lock()
+	close(a.mailbox)
+	a.writers.Unlock()
+	for c := range a.mailbox {
+		a.consume(c, false)
+	}
+	// 外部可以长期持有旧句柄，退出后无需继续保留邮箱槽位。
+	a.mailbox = nil
+	a.debugLifecycle("unloaded")
+	a.retire()
 }
 
-// started reports whether the actor is in the started state.
-func (a *Actor) started() bool {
-	return a.state.Load() == started
+// debugLifecycle 在实例表锁外记录本代消费的起止。实际移除以 Done 为准。
+func (a *Actor) debugLifecycle(state string) {
+	if logger := log.GetLogger(); logger.Enabled(context.Background(), slog.LevelDebug) {
+		logger.Debugf("actor activation kind=%s uid=%d state=%s", a.kind.name, a.id, state)
+	}
+}
+
+func (a *Actor) consume(c Context, start bool) {
+	c.enterActor(a)
+	a.owner.take(c)
+	c.runActor(start)
+	a.owner.finish()
+}
+
+// ActorResultState 区分未开工、正常返回（含业务错误）和处理期间 panic。
+type ActorResultState uint8
+
+const (
+	ActorSkipped ActorResultState = iota
+	ActorReturned
+	ActorPanicked
+)
+
+// ActorResult 只表示本地执行结果，不确认网络送达或事务提交。
+type ActorResult struct {
+	State ActorResultState
+	Body  []byte
+	Err   error
+}
+
+// Submit 将独占载荷和完成出口交给本代。提交失败不调用 complete，成功后由消费者调用一次。
+// 仅带期限的调用可等待空位，期限由发起方提供。complete 必须能在等待者离开后立即返回。
+func (a *Actor) Submit(ctx context.Context, uid int64, route int32, input any, complete func(ActorResult)) error {
+	if complete == nil {
+		return errors.ErrInvalidArgument
+	}
+	m := a.kind.methods[route]
+	if m == nil {
+		return errors.ErrUnregisterRoute
+	}
+	n := a.kind.node
+	r := n.reqPool.Get().(*request)
+	r.ctx, r.nid, r.uid, r.route = ctx, n.opts.id, uid, route
+	r.method, r.message, r.complete = m, input, complete
+	if err := a.send(r, true); err != nil {
+		r.message = nil
+		r.release()
+		return err
+	}
+	return nil
+}
+
+// Deliver 向本代投递本地单向消息，不等待空位或业务结果。
+func (a *Actor) Deliver(uid int64, message *cluster.Message) error {
+	m := a.kind.methods[message.Route]
+	if m == nil {
+		return errors.ErrUnregisterRoute
+	}
+	n := a.kind.node
+	buf, err := n.proxy.PackBuffer(message.Data)
+	if err != nil {
+		return err
+	}
+	r := n.reqPool.Get().(*request)
+	r.nid, r.uid, r.seq, r.route = n.opts.id, uid, message.Seq, message.Route
+	r.method, r.message = m, buf
+	r.ctx = context.Background()
+	if n.opts.ctxFunc != nil {
+		r.ctx = n.opts.ctxFunc()
+	}
+	if err := a.send(r, false); err != nil {
+		r.release()
+		return err
+	}
+	return nil
+}
+
+// Push 经本节点 Router 发送，回复只交给当前发送实例。
+func (a *Actor) Push(uid int64, message *cluster.Message) error {
+	if !a.active() {
+		return errors.ErrActorNotStarted
+	}
+	n := a.kind.node
+	buf, err := n.proxy.PackBuffer(message.Data)
+	if err != nil {
+		return err
+	}
+	return n.router.deliver("", n.opts.id, a, 0, uid, message.Seq, message.Route, buf)
+}
+
+// runActor 将 panic 与已返回的业务错误分开。执行后只使用事先取出的完成出口。
+func (r *request) runActor(start bool) {
+	var (
+		result   ActorResult
+		complete = r.complete
+	)
+	switch {
+	case !start:
+		result.Err = errors.ErrActorNotStarted
+	case r.ctx.Err() != nil:
+		result.Err = r.ctx.Err()
+	default:
+		result = r.execute()
+	}
+	if complete != nil {
+		defer xcall.Recover()
+		complete(result)
+	} else if result.State == ActorSkipped && r.method.discard != nil {
+		safeCallContextHandler(r.method.discard, r)
+	}
+}
+
+func (r *request) execute() (out ActorResult) {
+	out.State, out.Err = ActorPanicked, errors.ErrActorPanicked
+	defer xcall.Recover()
+	var input any
+	if r.complete != nil {
+		input = r.message
+	}
+	out.Body, out.Err = r.method.handle(r, input)
+	out.State = ActorReturned
+	return
 }

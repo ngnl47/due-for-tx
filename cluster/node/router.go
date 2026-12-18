@@ -50,6 +50,7 @@ var (
 // messages.
 type Router struct {
 	node                *Node
+	owner               contextOwner // 仅由 Node 的串行 dispatcher 使用
 	mwPool              sync.Pool
 	queue               *queue.Queue[*request]
 	routes              map[int32]*routeEntity
@@ -60,6 +61,7 @@ type Router struct {
 
 // routeEntity is a route entity.
 type routeEntity struct {
+	method  *actorMethod
 	route   int32        // Route number
 	handler RouteHandler // Route handler
 	options RouteOptions // Route options
@@ -78,6 +80,10 @@ func newRouter(node *Node) *Router {
 // AddRouteHandler adds a route handler.
 func (r *Router) AddRouteHandler(route int32, handler RouteHandler, opts ...RouteOptions) {
 	if r.node.isShut() {
+		if current := r.routes[route]; current != nil && current.method != nil {
+			log.Warnf("路由 %d 已分配给 Actor，拒绝覆盖", route)
+			return
+		}
 		if len(opts) > 0 {
 			r.routes[route] = &routeEntity{
 				route:   route,
@@ -153,11 +159,11 @@ func (r *Router) Group(groups ...func(group *RouterGroup)) *RouterGroup {
 // deliver routes a message. It fetches a request object from the pool, fills in the message content
 // and writes it to the routing queue for asynchronous handling. It returns the error reported when
 // the message fails to be enqueued.
-func (r *Router) deliver(gid, nid, pid string, cid, uid int64, seq, route int32, message any) error {
+func (r *Router) deliver(gid, nid string, sender *Actor, cid, uid int64, seq, route int32, message any) error {
 	req := r.node.reqPool.Get().(*request)
 	req.gid = gid
 	req.nid = nid
-	req.pid = pid
+	req.sender = sender
 	req.cid = cid
 	req.uid = uid
 	req.seq = seq
@@ -203,23 +209,29 @@ func (r *Router) handle(req *request) {
 		return
 	}
 
-	version := req.incrVersion()
-
 	route, ok := r.routes[req.route]
 	if !ok && r.defaultRouteHandler == nil {
 		routeID := req.route
-		req.compareVersionRecycle(version)
+		req.recycle()
 		r.node.messageRejected(cluster.MessageRoute, routeID)
 		return
 	}
 
+	if ok {
+		req.method = route.method
+	}
+	r.owner.take(req)
 	if r.preRouteHandler != nil {
 		safeCallContextHandler(r.preRouteHandler, req)
+		if r.owner.current == nil {
+			return
+		}
 	}
 
 	if ok {
 		if len(route.options.Middlewares) > 0 {
 			middleware := r.mwPool.Get().(*Middleware)
+			middleware.owner = &r.owner
 			middleware.index = -1
 			middleware.middlewares = route.options.Middlewares
 			middleware.routeHandler = route.handler
@@ -235,9 +247,7 @@ func (r *Router) handle(req *request) {
 		safeCallContextHandler(r.defaultRouteHandler, req)
 	}
 
-	req.compareVersionExecDefer(version)
-
-	req.compareVersionRecycle(version)
+	r.owner.finish()
 }
 
 // RouterGroup is a route group.

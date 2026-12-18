@@ -16,7 +16,7 @@ const (
 
 // actorReplyObservation captures a context before it is returned to the request pool.
 type actorReplyObservation struct {
-	pid      string
+	sender   *Actor
 	nid      string
 	uid      int64
 	seq      int32
@@ -50,37 +50,14 @@ func waitActorReplyRegression[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
-// newActorReplyRegressionActor registers handlers before any message is delivered.
-func newActorReplyRegressionActor(t *testing.T, n *Node, id string, routes map[int32]RouteHandler) *Actor {
-	t.Helper()
-
-	actor, err := n.Proxy().Spawn(newStubProcessorCreator(), WithActorKind("reply"), WithActorID(id))
-	if err != nil {
-		t.Fatalf("spawn failed: %v", err)
-	}
-	t.Cleanup(func() { actor.Destroy() })
-
-	for route, handler := range routes {
-		actor.AddRouteHandler(route, handler)
-	}
-
-	registered := make(chan struct{})
-	if err := actor.Invoke(func() { close(registered) }); err != nil {
-		t.Fatalf("handler registration barrier failed: %v", err)
-	}
-	waitActorReplyRegression(t, registered)
-
-	return actor
-}
-
 // observeActorReply captures the original source and the message metadata.
 func observeActorReply(ctx Context) actorReplyObservation {
 	observation := actorReplyObservation{
-		pid:   ctx.(*request).pid,
-		nid:   ctx.NID(),
-		uid:   ctx.UID(),
-		seq:   ctx.Seq(),
-		route: ctx.Route(),
+		sender: ctx.(*request).sender,
+		nid:    ctx.NID(),
+		uid:    ctx.UID(),
+		seq:    ctx.Seq(),
+		route:  ctx.Route(),
 	}
 	observation.parseErr = ctx.Parse(&observation.payload)
 
@@ -88,14 +65,14 @@ func observeActorReply(ctx Context) actorReplyObservation {
 }
 
 // checkActorReplyObservation verifies the source, payload and unchanged reply metadata.
-func checkActorReplyObservation(t *testing.T, n *Node, observation actorReplyObservation, pid, payload string) {
+func checkActorReplyObservation(t *testing.T, n *Node, observation actorReplyObservation, sender *Actor, payload string) {
 	t.Helper()
 
 	if observation.parseErr != nil || observation.replyErr != nil {
 		t.Fatalf("parse failed: %v; response failed: %v", observation.parseErr, observation.replyErr)
 	}
-	if observation.pid != pid || observation.nid != n.opts.id {
-		t.Errorf("unexpected message source: actor %q, node %q; want actor %q, node %q", observation.pid, observation.nid, pid, n.opts.id)
+	if observation.sender != sender || observation.nid != n.opts.id {
+		t.Errorf("unexpected message source: actor %p, node %q; want actor %p, node %q", observation.sender, observation.nid, sender, n.opts.id)
 	}
 	if observation.uid != actorReplyUID || observation.seq != actorReplySeq || observation.route != actorReplyRoute {
 		t.Errorf("unexpected message metadata: uid %d, seq %d, route %d", observation.uid, observation.seq, observation.route)
@@ -117,12 +94,10 @@ func TestActorDeliverResponseDoesNotFeedback(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			n := newTestNode(t)
-			setWorking(n)
-
 			responses := make(chan actorReplyObservation, 1)
 			checkpoints := make(chan int, 1)
 			calls := 0
-			actor := newActorReplyRegressionActor(t, n, "direct", map[int32]RouteHandler{
+			k := replyKind(t, n, map[int32]RouteHandler{
 				actorReplyRoute: func(ctx Context) {
 					calls++
 					// Reply only to the first message so a regression cannot loop indefinitely.
@@ -144,10 +119,12 @@ func TestActorDeliverResponseDoesNotFeedback(t *testing.T) {
 				actorReplyBarrierRoute: func(ctx Context) { checkpoints <- calls },
 			})
 
+			setWorking(n)
+			actor := testActor(t, k, 1)
 			if err := actor.Deliver(actorReplyUID, &cluster.Message{Route: actorReplyRoute, Seq: actorReplySeq, Data: "request"}); err != nil {
 				t.Fatalf("deliver failed: %v", err)
 			}
-			checkActorReplyObservation(t, n, waitActorReplyRegression(t, responses), "", "request")
+			checkActorReplyObservation(t, n, waitActorReplyRegression(t, responses), nil, "request")
 
 			// The same-queue barrier follows any message enqueued by Response before it returned.
 			if err := actor.Deliver(actorReplyUID, &cluster.Message{Route: actorReplyBarrierRoute}); err != nil {
@@ -172,60 +149,66 @@ func TestActorPushReplyDoesNotFeedback(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			n := newTestNode(t)
-			var receiver *Actor
 			var forwardErr error
-			n.router.AddRouteHandler(actorReplyRoute, func(ctx Context) {
-				forwardErr = receiver.Next(ctx)
-			})
-			setWorking(n)
-
 			requests := make(chan actorReplyObservation, 1)
 			replies := make(chan actorReplyObservation, 1)
 			checkpoints := make(chan actorReplyCounts, 1)
-			newActor := func(id string, counts *actorReplyCounts) *Actor {
-				return newActorReplyRegressionActor(t, n, id, map[int32]RouteHandler{
-					actorReplyRoute: func(ctx Context) {
-						observation := observeActorReply(ctx)
-						switch observation.payload {
-						case "request":
-							counts.requests++
-							if counts.requests == 1 {
-								observation.replyErr = ctx.Response("reply")
-								requests <- observation
-							}
-						case "reply":
-							counts.replies++
-							if counts.replies == 1 {
-								observation.replyErr = ctx.Response("terminal")
-								replies <- observation
-							}
-						default:
-							// A broken response origin can enqueue one terminal message, then stops.
-							counts.unexpected++
-						}
-					},
-					actorReplyBarrierRoute: func(ctx Context) { checkpoints <- *counts },
-				})
+			var sourceCounts, receiverCounts actorReplyCounts
+			countsFor := func(c Context) *actorReplyCounts {
+				if c.Actor().ID() == 1 {
+					return &sourceCounts
+				}
+				return &receiverCounts
 			}
-
-			source := newActor("source", &actorReplyCounts{})
-			receiver = source
+			k := replyKind(t, n, map[int32]RouteHandler{
+				actorReplyRoute: func(ctx Context) {
+					counts := countsFor(ctx)
+					observation := observeActorReply(ctx)
+					switch observation.payload {
+					case "request":
+						counts.requests++
+						if counts.requests == 1 {
+							observation.replyErr = ctx.Response("reply")
+							requests <- observation
+						}
+					case "reply":
+						counts.replies++
+						if counts.replies == 1 {
+							observation.replyErr = ctx.Response("terminal")
+							replies <- observation
+						}
+					default:
+						// 来源错误时可能收到一条终止消息，不能再应答。
+						counts.unexpected++
+					}
+				},
+				actorReplyBarrierRoute: func(ctx Context) { checkpoints <- *countsFor(ctx) },
+			})
+			if err := k.Expose(actorReplyRoute, ActorRoute{Bound: true, Handler: func(ctx Context) { forwardErr = ctx.Next() }}); err != nil {
+				t.Fatal(err)
+			}
+			setWorking(n)
+			source := testActor(t, k, 1)
+			receiver := source
 			if !tt.self {
-				receiver = newActor("receiver", &actorReplyCounts{})
+				receiver = testActor(t, k, 2)
+			}
+			if err := receiver.Bind(actorReplyUID); err != nil {
+				t.Fatal(err)
 			}
 
 			if err := source.Push(actorReplyUID, &cluster.Message{Route: actorReplyRoute, Seq: actorReplySeq, Data: "request"}); err != nil {
 				t.Fatalf("push failed: %v", err)
 			}
 			pushed := waitActorReplyRegression(t, n.router.receive())
-			checkActorReplyObservation(t, n, observeActorReply(pushed), source.PID(), "request")
+			checkActorReplyObservation(t, n, observeActorReply(pushed), source, "request")
 			n.router.handle(pushed)
 			if forwardErr != nil {
 				t.Fatalf("forward to actor failed: %v", forwardErr)
 			}
 
-			checkActorReplyObservation(t, n, waitActorReplyRegression(t, requests), source.PID(), "request")
-			checkActorReplyObservation(t, n, waitActorReplyRegression(t, replies), "", "reply")
+			checkActorReplyObservation(t, n, waitActorReplyRegression(t, requests), source, "request")
+			checkActorReplyObservation(t, n, waitActorReplyRegression(t, replies), nil, "reply")
 
 			if err := source.Deliver(actorReplyUID, &cluster.Message{Route: actorReplyBarrierRoute}); err != nil {
 				t.Fatalf("source message barrier failed: %v", err)
@@ -248,4 +231,18 @@ func TestActorPushReplyDoesNotFeedback(t *testing.T) {
 			}
 		})
 	}
+}
+
+func replyKind(t *testing.T, n *Node, routes map[int32]RouteHandler) *ActorKind {
+	t.Helper()
+	k, err := n.Proxy().RegisterActorKind("reply", 4, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for route, fn := range routes {
+		if err := k.AddMethod(route, func(c Context, _ any) ([]byte, error) { fn(c); return nil, nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return k
 }

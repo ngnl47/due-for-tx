@@ -62,7 +62,7 @@ func TestEventDeferAndCancel(t *testing.T) {
 	e.Defer(func() { order = append(order, 2) })
 	e.Defer(func() { order = append(order, 3) }, true)
 
-	e.compareVersionExecDefer(e.loadVersion())
+	e.execDefer()
 
 	if len(order) != 3 || order[0] != 2 || order[1] != 1 || order[2] != 3 {
 		t.Fatalf("unexpected defer order: %v", order)
@@ -72,7 +72,7 @@ func TestEventDeferAndCancel(t *testing.T) {
 	e2 := &event{}
 	e2.Defer(func() { called.Add(1) })
 	e2.Cancel()
-	e2.compareVersionExecDefer(e2.loadVersion())
+	e2.execDefer()
 
 	if called.Load() != 0 {
 		t.Fatal("cancelled defer should not run")
@@ -88,13 +88,13 @@ func TestEventClone(t *testing.T) {
 	e.event = cluster.Reconnect
 
 	act := &Actor{}
-	e.actor.Store(act)
+	e.actor = act
 
 	c := e.Clone().(*event)
 	if c.gid != "gate-1" || c.cid != 5 || c.uid != 6 || c.event != cluster.Reconnect {
 		t.Fatalf("unexpected clone: %+v", c)
 	}
-	if c.actor.Load() != act {
+	if c.Actor() != act {
 		t.Fatal("the actor should be carried over to the clone")
 	}
 	if c.ctx != e.ctx {
@@ -289,61 +289,16 @@ func TestEventSubscribe(t *testing.T) {
 	})
 }
 
-// TestEventActorHelpers verifies the actor helpers of an event.
-func TestEventActorHelpers(t *testing.T) {
-	n, e := newWorkingEvent(t)
-	registerTestActor(n.scheduler, "room", "1")
-	e.uid = 100
-
-	if err := e.BindActor("room", "1"); err != nil {
-		t.Fatalf("bind actor failed: %v", err)
-	}
-	if _, ok := e.Actor("room", "1"); !ok {
-		t.Fatal("actor should exist")
-	}
-
-	e.UnbindActor("room")
-
-	if _, err := e.Spawn(nil); !errors.Is(err, errors.ErrInvalidArgument) {
-		t.Fatalf("expect ErrInvalidArgument, got %v", err)
-	}
-	if e.Kill("not-exist", "1") {
-		t.Fatal("killing a missing actor should return false")
-	}
-}
-
-// TestEventInvoke verifies the invoke helper for both the global and the actor scope.
+// Node 层的函数任务、定时器仍通过 Proxy 提交。
 func TestEventInvoke(t *testing.T) {
 	t.Run("global", func(t *testing.T) {
 		_, e := newWorkingEvent(t)
 
-		if err := e.Invoke(func() {}); err != nil {
+		if err := e.Proxy().Invoke(func() {}); err != nil {
 			t.Fatalf("invoke failed: %v", err)
 		}
 	})
 
-	t.Run("actor", func(t *testing.T) {
-		n, e := newWorkingEvent(t)
-
-		act, err := n.Proxy().Spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("1"))
-		if err != nil {
-			t.Fatalf("spawn failed: %v", err)
-		}
-		t.Cleanup(func() { act.Destroy() })
-
-		e.actor.Store(act)
-
-		done := make(chan struct{})
-		if err = e.Invoke(func() { close(done) }, true); err != nil {
-			t.Fatalf("invoke failed: %v", err)
-		}
-
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("actor invoke should be executed")
-		}
-	})
 }
 
 // TestEventAfterFunc verifies the delayed call helpers of an event.
@@ -352,7 +307,7 @@ func TestEventAfterFunc(t *testing.T) {
 		_, e := newWorkingEvent(t)
 
 		done := make(chan struct{})
-		if _, err := e.AfterFunc(10*time.Millisecond, func() { close(done) }); err != nil {
+		if _, err := e.Proxy().AfterFunc(10*time.Millisecond, func() { close(done) }); err != nil {
 			t.Fatalf("after func failed: %v", err)
 		}
 
@@ -362,31 +317,11 @@ func TestEventAfterFunc(t *testing.T) {
 			t.Fatal("after func should run")
 		}
 
-		if _, err := e.AfterInvoke(time.Millisecond, func() {}); err != nil {
+		if _, err := e.Proxy().AfterInvoke(time.Millisecond, func() {}); err != nil {
 			t.Fatalf("after invoke failed: %v", err)
 		}
 	})
 
-	t.Run("actor", func(t *testing.T) {
-		n, e := newWorkingEvent(t)
-
-		act, err := n.Proxy().Spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("2"))
-		if err != nil {
-			t.Fatalf("spawn failed: %v", err)
-		}
-		t.Cleanup(func() { act.Destroy() })
-
-		e.actor.Store(act)
-
-		if _, err = e.AfterFunc(5*time.Millisecond, func() {}); err != nil {
-			t.Fatalf("actor after func failed: %v", err)
-		}
-		if _, err = e.AfterInvoke(5*time.Millisecond, func() {}); err != nil {
-			t.Fatalf("actor after invoke failed: %v", err)
-		}
-
-		time.Sleep(50 * time.Millisecond)
-	})
 }
 
 // TestEventGetIP verifies the client IP helper of an event.
@@ -476,55 +411,36 @@ func TestEventNewMeshClient(t *testing.T) {
 	})
 }
 
-// TestEventStateHelpers verifies the actor, version and defer helpers of an event.
-func TestEventStateHelpers(t *testing.T) {
-	e := &event{}
-	act := &Actor{}
-
-	e.storeActor(act)
-	if e.actor.Load() != act {
-		t.Fatal("actor should be stored")
+// 事件按订阅者投递副本。与请求转交不同，Trigger 必须继续持有并结算原事件。
+func TestEventBroadcastOwnership(t *testing.T) {
+	var (
+		n         = newTestNode(t)
+		original  Context
+		completed bool
+		received  = make(chan bool, 1)
+	)
+	n.trigger.addEventHandler(cluster.Connect, func(ctx Context) {
+		original = ctx
+		ctx.Defer(func() { completed = true })
+		if err := ctx.Next(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	k := testKind(t, n, "room", 1, ignoreMessage)
+	if err := k.AddEventHandler(cluster.Connect, func(ctx Context) {
+		ok := ctx != original && ctx.UID() == 7 && ctx.Actor().ID() == 1
+		ctx.Defer(func() { received <- ok })
+	}); err != nil {
+		t.Fatal(err)
 	}
-	e.deleteActor()
-	if e.actor.Load() != nil {
-		t.Fatal("actor should be cleared")
-	}
-
-	if e.loadVersion() != 0 {
-		t.Fatal("initial version should be zero")
-	}
-	if v := e.incrVersion(); v != 1 {
-		t.Fatalf("expect version 1, got %d", v)
-	}
-	if v := e.decrVersion(); v != 0 {
-		t.Fatalf("expect version 0, got %d", v)
-	}
-
-	e.Defer(func() {})
-	e.cancelDefer()
-	e.recoverDefer()
-	e.releaseDefer()
-}
-
-// TestEventCompareVersionRecycle verifies the version-based recycling of an event.
-func TestEventCompareVersionRecycle(t *testing.T) {
-	n := newTestNode(t)
 	setWorking(n)
-
-	e := n.evtPool.Get().(*event)
-	e.version.Store(5)
-	e.compareVersionRecycle(5)
-
-	if e.event != 0 || e.uid != 0 {
-		t.Fatal("event should be recycled")
+	testActor(t, k, 1)
+	if err := n.trigger.trigger(cluster.Connect, "gate", 1, 7); err != nil {
+		t.Fatal(err)
 	}
-
-	e2 := n.evtPool.Get().(*event)
-	e2.version.Store(7)
-	e2.compareVersionRecycle(8)
-
-	if e2.version.Load() != 7 {
-		t.Fatal("a mismatched version should not recycle")
+	n.trigger.handle(<-n.trigger.receive())
+	if !waitActorReplyRegression(t, received) || !completed {
+		t.Fatal("原事件和副本未独立完成")
 	}
 }
 
@@ -533,10 +449,11 @@ func TestEventRelease(t *testing.T) {
 	n := newTestNode(t)
 
 	e := &event{node: n, ctx: context.Background(), gid: "gate-1", cid: 1, uid: 2, event: cluster.Connect}
+	e.enterActor(&Actor{})
 	e.Defer(func() {})
 	e.release()
 
-	if e.gid != "" || e.cid != 0 || e.uid != 0 || e.event != 0 || e.chain != nil {
+	if e.gid != "" || e.cid != 0 || e.uid != 0 || e.event != 0 || e.chain != nil || e.Actor() != nil {
 		t.Fatalf("event should be fully reset: %+v", e)
 	}
 	if e.ctx != context.Background() {
@@ -549,13 +466,13 @@ func TestEventInvokeOnShutNode(t *testing.T) {
 	n := newTestNode(t)
 	e := n.evtPool.Get().(*event)
 
-	if err := e.Invoke(func() {}); !errors.Is(err, errors.ErrNodeShutdown) {
+	if err := e.Proxy().Invoke(func() {}); !errors.Is(err, errors.ErrNodeShutdown) {
 		t.Fatalf("expect ErrNodeShutdown, got %v", err)
 	}
-	if _, err := e.AfterFunc(time.Millisecond, func() {}); !errors.Is(err, errors.ErrNodeShutdown) {
+	if _, err := e.Proxy().AfterFunc(time.Millisecond, func() {}); !errors.Is(err, errors.ErrNodeShutdown) {
 		t.Fatalf("expect ErrNodeShutdown, got %v", err)
 	}
-	if _, err := e.AfterInvoke(time.Millisecond, func() {}); !errors.Is(err, errors.ErrNodeShutdown) {
+	if _, err := e.Proxy().AfterInvoke(time.Millisecond, func() {}); !errors.Is(err, errors.ErrNodeShutdown) {
 		t.Fatalf("expect ErrNodeShutdown, got %v", err)
 	}
 }

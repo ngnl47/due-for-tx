@@ -53,20 +53,18 @@ type Node struct {
 	instances    []*registry.ServiceInstance
 	instancesMu  sync.Mutex // Serializes the registration, refresh and deregistration of the service instances
 	linker       *node.Server
-	scheduler    *Scheduler
+	kinds        map[string]*ActorKind
 	transporter  transport.Server
 	rw           sync.RWMutex
 	hooks        map[cluster.Hook][]HookHandler
 	dispatchGoid atomic.Int64
+	waitMu       sync.Mutex // 串行化等待登记与正常退出的最终判断
 	counter      atomic.Int64
 	done         chan struct{}
 	wg           sync.WaitGroup
 }
 
-// NewNode creates a node server.
-//
-// It initializes internal components such as the proxy, tasker, router, trigger and scheduler, and
-// starts in the shut state.
+// NewNode 初始化路由、事件、任务队列与 Actor 类型表，初始状态为 Shut。
 func NewNode(opts ...Option) *Node {
 	o := defaultOptions()
 	for _, opt := range opts {
@@ -80,7 +78,7 @@ func NewNode(opts ...Option) *Node {
 	n.tasker = queue.NewTasker(n.opts.taskQueueSize, n.opts.taskWriteTimeout, &sync.RWMutex{})
 	n.router = newRouter(n)
 	n.trigger = newTrigger(n)
-	n.scheduler = newScheduler(n)
+	n.kinds = make(map[string]*ActorKind)
 	n.hooks = make(map[cluster.Hook][]HookHandler)
 	n.services = make([]*serviceEntity, 0)
 	n.instances = make([]*registry.ServiceInstance, 0)
@@ -149,28 +147,24 @@ func (n *Node) Start() {
 	n.runHookFunc(cluster.Start)
 }
 
-// Close closes the node.
-//
-// It sets the state to hang, stops accepting new messages and waits for all in-flight asynchronous
-// tasks to finish. The messages already in the route and event queues are not waited for and the
-// dispatcher keeps processing them until Destroy; any residual messages not drained by Destroy are
-// discarded.
+// Close 进入 Hang 后通知所有 Actor 停止，等待已登记的工作完成。
+// Router 和 Trigger 的积压不计入关闭屏障，分派继续到 Destroy，剩余消息由 Destroy 清理。
 func (n *Node) Close() {
-	if !n.state.CompareAndSwap(int32(cluster.Work), int32(cluster.Hang)) {
-		if !n.state.CompareAndSwap(int32(cluster.Busy), int32(cluster.Hang)) {
-			return
-		}
+	// 进入 Hang 和登记本次关闭互斥于最终归零。最后一个 Actor 先退出时，
+	// 注册刷新与 Close Hook 仍可完成，Hook 也能继续登记自己的收尾任务。
+	n.waitMu.Lock()
+	if !n.state.CompareAndSwap(int32(cluster.Work), int32(cluster.Hang)) &&
+		!n.state.CompareAndSwap(int32(cluster.Busy), int32(cluster.Hang)) {
+		n.waitMu.Unlock()
+		return
 	}
+	n.counter.Add(1)
+	n.waitMu.Unlock()
 
+	n.stopActors()
 	n.refreshServiceInstances()
-
 	n.runHookFunc(cluster.Close)
-
-	if n.counter.Load() <= 0 {
-		if n.state.CompareAndSwap(int32(cluster.Hang), int32(cluster.Shut)) {
-			close(n.done)
-		}
-	}
+	n.doDoneWait()
 
 	<-n.done
 }
@@ -184,6 +178,8 @@ func (n *Node) Destroy() {
 	if !n.destroyed.CompareAndSwap(false, true) {
 		return
 	}
+
+	n.stopActors()
 
 	// Release the Close waiters that may be interrupted by a timeout.
 	if n.state.CompareAndSwap(int32(cluster.Hang), int32(cluster.Shut)) {
@@ -624,57 +620,44 @@ func (n *Node) printInfo() {
 	info.Print("Node", rows...)
 }
 
-// doDoneWait completes one wait count.
-//
-// It does nothing when the node has been shut; otherwise it decrements the wait count and, when the
-// count reaches zero in the hang state, completes the node shutdown.
-//
-// Close reads the wait count after switching the node to hang, so the decision to finish the
-// shutdown must use the state observed after the decrement. Using the state read before the
-// decrement could miss the wakeup when the last wait completes concurrently with Close and leave
-// Close blocked forever.
-func (n *Node) doDoneWait() bool {
-	if n == nil {
-		return false
+// tryFinishClose 在登记锁内重新判定。此前观察到零之后，其他 Kind 或 Hang 期间的任务仍可登记。
+func (n *Node) tryFinishClose() {
+	n.waitMu.Lock()
+	if n.counter.Load() == 0 && n.state.CompareAndSwap(int32(cluster.Hang), int32(cluster.Shut)) {
+		close(n.done)
 	}
-
-	if n.getState() == cluster.Shut {
-		return false
-	}
-
-	if n.counter.Add(-1) > 0 {
-		return true
-	}
-
-	if n.getState() != cluster.Hang {
-		return true
-	}
-
-	if !n.state.CompareAndSwap(int32(cluster.Hang), int32(cluster.Shut)) {
-		return false
-	}
-
-	close(n.done)
-
-	return true
+	n.waitMu.Unlock()
 }
 
-// doAddWait adds one wait count.
-//
-// It only refuses to register in the shut state; registration is still allowed in the hang state so
-// that asynchronous tasks submitted from route and event handlers can still be tracked during the
-// Close wait. After registering, the state is re-checked and rolled back, avoiding a count that
-// nobody waits for when it races with the shutdown decision (Hang to Shut).
-func (n *Node) doAddWait() bool {
+// doDoneWait 归还一次登记。先扣减再读状态，确保与 Close 并发时至少有一方检查最后一次归零。
+func (n *Node) doDoneWait() bool {
 	if n == nil || n.getState() == cluster.Shut {
 		return false
 	}
 
-	n.counter.Add(1)
+	if n.counter.Add(-1) == 0 && n.getState() == cluster.Hang {
+		n.tryFinishClose()
+	}
+
+	return true
+}
+
+// doAddWait 在 Hang 期间仍允许登记。Destroy 可强制中止等待，保留登记后的状态复核。
+func (n *Node) doAddWait() bool {
+	if n == nil {
+		return false
+	}
+
+	n.waitMu.Lock()
+	defer n.waitMu.Unlock()
 
 	if n.getState() == cluster.Shut {
-		n.counter.Add(-1)
+		return false
+	}
 
+	n.counter.Add(1)
+	if n.getState() == cluster.Shut {
+		n.counter.Add(-1)
 		return false
 	}
 

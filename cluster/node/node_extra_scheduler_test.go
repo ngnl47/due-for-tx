@@ -3,304 +3,101 @@ package node
 import (
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/errors"
 )
 
-// TestSchedulerDispatchRequest verifies the request dispatch paths.
-func TestSchedulerDispatchRequest(t *testing.T) {
-	t.Run("missing uid", func(t *testing.T) {
-		n := newTestNode(t)
-		setWorking(n)
-
-		req := n.reqPool.Get().(*request)
-		if err := n.scheduler.dispatch(req); !errors.Is(err, errors.ErrMissingDispatchStrategy) {
-			t.Fatalf("expect ErrMissingDispatchStrategy, got %v", err)
-		}
-	})
-
-	t.Run("unregistered route", func(t *testing.T) {
-		n := newTestNode(t)
-		setWorking(n)
-
-		req := n.reqPool.Get().(*request)
-		req.uid = 100
-		req.route = 404
-
-		if err := n.scheduler.dispatch(req); !errors.Is(err, errors.ErrUnregisterRoute) {
-			t.Fatalf("expect ErrUnregisterRoute, got %v", err)
-		}
-	})
-
-	t.Run("unbound user", func(t *testing.T) {
-		n := newTestNode(t)
-		setWorking(n)
-
-		n.scheduler.routes.Store(int32(1), "room")
-
-		req := n.reqPool.Get().(*request)
-		req.uid = 100
-		req.route = 1
-
-		if err := n.scheduler.dispatch(req); !errors.Is(err, errors.ErrNotBindActor) {
-			t.Fatalf("expect ErrNotBindActor, got %v", err)
-		}
-	})
-
-	t.Run("bound actor", func(t *testing.T) {
-		n := newTestNode(t)
-		setWorking(n)
-
-		act, err := n.Proxy().Spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("1"))
-		if err != nil {
-			t.Fatalf("spawn failed: %v", err)
-		}
-		t.Cleanup(func() { act.Destroy() })
-
-		var called atomic.Int32
-
-		// Register the route through the actor task queue and wait until it has been applied, so
-		// that the route map is never accessed concurrently from the test goroutine.
-		registered := make(chan struct{})
-		act.AddRouteHandler(1, func(ctx Context) { called.Add(1) })
-		if _, err = act.taskQueue.Commit(func() { close(registered) }); err != nil {
-			t.Fatalf("commit failed: %v", err)
-		}
-
-		select {
-		case <-registered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("the route handler should be registered")
-		}
-
-		n.scheduler.routes.Store(int32(1), "room")
-		if err = n.scheduler.bindActor(100, "room", "1"); err != nil {
-			t.Fatalf("bind actor failed: %v", err)
-		}
-
-		req := n.reqPool.Get().(*request)
-		req.ctx = newTestNodeCtx()
-		req.uid = 100
-		req.route = 1
-		req.message = []byte("x")
-
-		if err = n.scheduler.dispatch(req); err != nil {
-			t.Fatalf("dispatch failed: %v", err)
-		}
-
-		deadline := time.Now().Add(2 * time.Second)
-		for called.Load() == 0 && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
-		}
-		if called.Load() != 1 {
-			t.Fatalf("expect the actor handler called once, got %d", called.Load())
-		}
-	})
-}
-
-// TestSchedulerDispatchEvent verifies the event dispatch paths.
-func TestSchedulerDispatchEvent(t *testing.T) {
-	t.Run("no actor", func(t *testing.T) {
-		n := newTestNode(t)
-		setWorking(n)
-
-		e := n.evtPool.Get().(*event)
-		if err := n.scheduler.dispatch(e); err != nil {
-			t.Fatalf("dispatch failed: %v", err)
-		}
-	})
-
-	t.Run("matching actor", func(t *testing.T) {
-		n := newTestNode(t)
-		setWorking(n)
-
-		act, err := n.Proxy().Spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("1"))
-		if err != nil {
-			t.Fatalf("spawn failed: %v", err)
-		}
-		t.Cleanup(func() { act.Destroy() })
-
-		var called atomic.Int32
-
-		// Register the handler through the actor task queue and wait until it has been applied, so
-		// that the event subscription is visible to the scheduler before the event is dispatched.
-		registered := make(chan struct{})
-		act.AddEventHandler(cluster.Connect, func(ctx Context) { called.Add(1) })
-		if _, err = act.taskQueue.Commit(func() { close(registered) }); err != nil {
-			t.Fatalf("commit failed: %v", err)
-		}
-
-		select {
-		case <-registered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("the event handler should be registered")
-		}
-
-		n.scheduler.routes.Store(int32(1), "room")
-		if err = n.scheduler.bindActor(100, "room", "1"); err != nil {
-			t.Fatalf("bind actor failed: %v", err)
-		}
-
-		e := n.evtPool.Get().(*event)
-		e.ctx = newTestNodeCtx()
-		e.event = cluster.Connect
-		e.uid = 100
-
-		if err = n.scheduler.dispatch(e); err != nil {
-			t.Fatalf("dispatch failed: %v", err)
-		}
-
-		deadline := time.Now().Add(2 * time.Second)
-		for called.Load() == 0 && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
-		}
-		if called.Load() != 1 {
-			t.Fatalf("expect the actor event handler called once, got %d", called.Load())
-		}
-	})
-
-	t.Run("subscription removed on destroy", func(t *testing.T) {
-		n := newTestNode(t)
-		setWorking(n)
-
-		act, err := n.Proxy().Spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("3"))
-		if err != nil {
-			t.Fatalf("spawn failed: %v", err)
-		}
-		t.Cleanup(func() { act.Destroy() })
-
-		registered := make(chan struct{})
-		act.AddEventHandler(cluster.Connect, func(ctx Context) {})
-		if _, err = act.taskQueue.Commit(func() { close(registered) }); err != nil {
-			t.Fatalf("commit failed: %v", err)
-		}
-
-		select {
-		case <-registered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("the event handler should be registered")
-		}
-
-		if _, ok := n.scheduler.events.Load(cluster.Connect); !ok {
-			t.Fatal("the event subscription should exist")
-		}
-
-		act.Destroy()
-
-		if value, ok := n.scheduler.events.Load(cluster.Connect); ok {
-			entity := value.(*eventEntity)
-			entity.mu.RLock()
-			_, subscribed := entity.actors[act]
-			entity.mu.RUnlock()
-
-			if subscribed {
-				t.Fatal("a destroyed actor must not remain subscribed to events")
+// Node 已接受并成功转交后，停止丢弃必须由唯一消费者结算，不能重新调用入口拒绝。
+func TestActorRouteDiscard(t *testing.T) {
+	var (
+		posts, discards, rejected atomic.Int32
+		n                         = newTestNode(t)
+		entered                   = make(chan struct{})
+		resume                    = make(chan struct{})
+		body                      = &trackedRequestBuffer{}
+		k                         = testKind(t, n, "room", 2, func(c Context, _ any) ([]byte, error) {
+			if c.Seq() != 1 {
+				t.Error("已停止仍开工")
+				return nil, nil
 			}
+			close(entered)
+			<-resume
+			return nil, nil
+		})
+	)
+	n.router.SetPostRouteHandler(func(c Context) {
+		if c.Seq() == 2 {
+			posts.Add(1)
 		}
 	})
-
-	t.Run("non dispatchable actor", func(t *testing.T) {
-		n := newTestNode(t)
-		setWorking(n)
-
-		act, err := n.Proxy().Spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("2"), WithActorNonDispatch())
-		if err != nil {
-			t.Fatalf("spawn failed: %v", err)
+	if err := k.Expose(1, ActorRoute{RouteOptions: InternalRoute, Handler: func(c Context) {
+		if err := c.Next(); err != nil {
+			rejected.Add(1)
 		}
-		t.Cleanup(func() { act.Destroy() })
-
-		e := n.evtPool.Get().(*event)
-		e.event = cluster.Connect
-
-		if err = n.scheduler.dispatch(e); err != nil {
-			t.Fatalf("dispatch failed: %v", err)
+	}, Discard: func(c Context) {
+		if c.UID() != 9 || c.Seq() != 2 || body.releases.Load() != 0 {
+			t.Error("入口错误或丢弃时请求已被回收")
 		}
-	})
-}
-
-// TestSchedulerSpawnErrors verifies the actor creation error paths.
-func TestSchedulerSpawnErrors(t *testing.T) {
-	t.Run("invalid arguments", func(t *testing.T) {
-		n := newTestNode(t)
-		setWorking(n)
-
-		if _, err := n.scheduler.spawn(newStubProcessorCreator()); !errors.Is(err, errors.ErrInvalidArgument) {
-			t.Fatalf("expect ErrInvalidArgument, got %v", err)
-		}
-	})
-
-	t.Run("nil processor", func(t *testing.T) {
-		n := newTestNode(t)
-		setWorking(n)
-
-		_, err := n.scheduler.spawn(func(actor *Actor, args ...any) Processor { return nil },
-			WithActorKind("room"), WithActorID("1"))
-		if !errors.Is(err, errors.ErrActorCreateFailed) {
-			t.Fatalf("expect ErrActorCreateFailed, got %v", err)
-		}
-	})
-
-	t.Run("duplicate actor", func(t *testing.T) {
-		n := newTestNode(t)
-		setWorking(n)
-
-		act, err := n.Proxy().Spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("1"))
-		if err != nil {
-			t.Fatalf("spawn failed: %v", err)
-		}
-		t.Cleanup(func() { act.Destroy() })
-
-		if _, err = n.scheduler.spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("1")); !errors.Is(err, errors.ErrActorExists) {
-			t.Fatalf("expect ErrActorExists, got %v", err)
-		}
-	})
-
-	t.Run("node shutdown", func(t *testing.T) {
-		n := newTestNode(t)
-
-		_, err := n.scheduler.spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("1"))
-		if !errors.Is(err, errors.ErrNodeShutdown) {
-			t.Fatalf("expect ErrNodeShutdown, got %v", err)
-		}
-	})
-
-	t.Run("non waited actor on shut node", func(t *testing.T) {
-		n := newTestNode(t)
-
-		// WithActorNonWait disables the wait registration, so the actor may still be created.
-		act, err := n.scheduler.spawn(newStubProcessorCreator(),
-			WithActorKind("room"), WithActorID("1"), WithActorNonWait())
-		if err != nil {
-			t.Fatalf("spawn failed: %v", err)
-		}
-		t.Cleanup(func() { act.Destroy() })
-	})
-}
-
-// TestSchedulerKill verifies killing an actor.
-func TestSchedulerKill(t *testing.T) {
-	n := newTestNode(t)
+		discards.Add(1)
+	}}); err != nil {
+		t.Fatal(err)
+	}
 	setWorking(n)
-
-	act, err := n.Proxy().Spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("1"))
-	if err != nil {
-		t.Fatalf("spawn failed: %v", err)
+	a := testActor(t, k, 9)
+	if err := a.Deliver(9, &cluster.Message{Route: 1, Seq: 1}); err != nil {
+		t.Fatal(err)
 	}
-
-	if !n.scheduler.kill("room", "1") {
-		t.Fatal("expect the actor to be killed")
+	waitActorReplyRegression(t, entered)
+	if err := n.router.deliver("", "other", nil, 0, 9, 2, 1, body); err != nil {
+		t.Fatal(err)
 	}
-	if n.scheduler.kill("room", "1") {
-		t.Fatal("expect the second kill to fail")
+	n.router.handle(<-n.router.receive())
+	if err := a.Deliver(9, &cluster.Message{Route: 1, Seq: 3}); err != nil {
+		t.Fatal(err)
 	}
-
-	_ = act
+	a.RequestStop()
+	close(resume)
+	waitActorReplyRegression(t, a.Done())
+	if discards.Load() != 1 || rejected.Load() != 0 || posts.Load() != 1 || body.releases.Load() != 1 {
+		t.Fatal("丢弃结算或资源回收次数不符")
+	}
 }
 
-// TestSchedulerReleaseKind verifies releasing a non-existent kind.
-func TestSchedulerReleaseKind(t *testing.T) {
-	n := newTestNode(t)
-	n.scheduler.releaseKind("missing")
+// 走真实解包和 Router 路径，内部方法不会因为注册在 Kind 上而对外可见。
+func TestActorRouteProvider(t *testing.T) {
+	var (
+		n    = newTestNode(t, WithMessageFailureHandler(func(cluster.MessageFailure) {}))
+		seen = make(chan int64, 1)
+		k    = testKind(t, n, "role", 2, func(c Context, _ any) ([]byte, error) { seen <- c.Actor().ID(); return nil, nil })
+	)
+	if err := k.AddMethod(2, func(Context, any) ([]byte, error) { t.Error("未经公开调用内部方法"); return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Expose(1, ActorRoute{Handler: func(c Context) {
+		if err := c.Next(); err != nil {
+			t.Error(err)
+		}
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	setWorking(n)
+	testActor(t, k, 11)
+	p := &provider{node: n}
+	for _, id := range []int32{2, 1} {
+		if err := p.Deliver(t.Context(), "gate", "", 9, 11, packTestMessage(t, id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := waitActorReplyRegression(t, n.router.receive())
+	if req.Route() != 1 || len(n.router.receive()) != 0 {
+		t.Fatal("内部方法进入 Router")
+	}
+	n.router.handle(req)
+	if waitActorReplyRegression(t, seen) != 11 {
+		t.Fatal("首包未到达目标")
+	}
+	if err := k.Expose(2, ActorRoute{}); !errors.Is(err, errors.ErrIllegalOperation) {
+		t.Fatal(err)
+	}
 }

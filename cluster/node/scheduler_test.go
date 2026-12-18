@@ -2,186 +2,159 @@ package node
 
 import (
 	"sync"
-	"sync/atomic"
 	"testing"
 
+	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/errors"
 )
 
-// newTestScheduler creates a scheduler for testing (binding relation operations do not depend on a
-// Node instance).
-func newTestScheduler() *Scheduler {
-	return newScheduler(nil)
-}
-
-// registerTestActor directly registers a started test actor to the scheduler.
-func registerTestActor(s *Scheduler, kind, id string) *Actor {
-	act := &Actor{
-		opts:      &actorOptions{kind: kind, id: id},
-		scheduler: s,
-	}
-	act.pid = kind + "/" + id
-	act.state.Store(started)
-	s.actors.Store(act.PID(), act)
-	return act
-}
-
-func TestSchedulerBindAndLoadActor(t *testing.T) {
-	s := newTestScheduler()
-	registerTestActor(s, "room", "1")
-
-	if err := s.bindActor(1001, "room", "1"); err != nil {
-		t.Fatalf("bindActor failed: %v", err)
-	}
-
-	act, ok := s.loadActor(1001, "room")
-	if !ok {
-		t.Fatal("loadActor: actor not found")
-	}
-	if act.Kind() != "room" || act.ID() != "1" {
-		t.Fatalf("loadActor: unexpected actor %s", act.PID())
-	}
-
-	if err := s.unbindActor(1001, "room"); err != nil {
-		t.Fatalf("unbindActor failed: %v", err)
-	}
-
-	if _, ok = s.loadActor(1001, "room"); ok {
-		t.Fatal("loadActor: actor should be unbound")
-	}
-}
-
-func TestSchedulerBindActorFailed(t *testing.T) {
-	s := newTestScheduler()
-
-	if err := s.bindActor(0, "room", "1"); !errors.Is(err, errors.ErrIllegalOperation) {
-		t.Fatalf("expect ErrIllegalOperation, got %v", err)
-	}
-
-	if err := s.bindActor(1001, "room", "1"); !errors.Is(err, errors.ErrNotFoundActor) {
-		t.Fatalf("expect ErrNotFoundActor, got %v", err)
-	}
-
-	act := registerTestActor(s, "room", "1")
-	act.state.Store(destroyed)
-
-	if err := s.bindActor(1001, "room", "1"); !errors.Is(err, errors.ErrActorNotStarted) {
-		t.Fatalf("expect ErrActorNotStarted, got %v", err)
-	}
-}
-
-func TestSchedulerUnbindAllActor(t *testing.T) {
-	s := newTestScheduler()
-	act := registerTestActor(s, "room", "1")
-
-	const uids = 1000
-	for i := range uids {
-		if err := s.bindActor(int64(i+1), "room", "1"); err != nil {
-			t.Fatalf("bindActor failed: %v", err)
-		}
-	}
-
-	s.unbindAllActor(act)
-
-	for i := range uids {
-		if _, ok := s.loadActor(int64(i+1), "room"); ok {
-			t.Fatalf("uid %d should be unbound", i+1)
-		}
-	}
-
-	total := 0
-	for i := range s.shards {
-		total += len(s.shards[i].relations)
-	}
-	if total != 0 {
-		t.Fatalf("relations should be empty, got %d", total)
-	}
-}
-
-func TestSchedulerConcurrentBindUnbind(t *testing.T) {
-	s := newTestScheduler()
-	registerTestActor(s, "room", "1")
-
-	var wg sync.WaitGroup
-	for g := range 8 {
-		wg.Add(1)
-		go func(g int) {
-			defer wg.Done()
-			base := int64(g*10000) + 1
-			for i := range 5000 {
-				uid := base + int64(i)
-				if err := s.bindActor(uid, "room", "1"); err != nil {
-					t.Errorf("bindActor failed: %v", err)
-					return
-				}
-				if _, ok := s.loadActor(uid, "room"); !ok {
-					t.Errorf("loadActor: actor not found, uid: %d", uid)
-					return
-				}
-				if err := s.unbindActor(uid, "room"); err != nil {
-					t.Errorf("unbindActor failed: %v", err)
-					return
-				}
+// 迁移原调度器的用户索引测试。换绑不重派已接纳的请求，旧实例退出只移除仍属于自己的绑定。
+func TestActorBindingIsolation(t *testing.T) {
+	var (
+		n      = newTestNode(t)
+		start  = make(chan struct{})
+		resume = make(chan struct{})
+		seen   = make(chan [2]int64, 2)
+		k      = testKind(t, n, "room", 2, func(ctx Context, _ any) ([]byte, error) {
+			if ctx.Actor().ID() == 1 {
+				close(start)
+				<-resume
 			}
-		}(g)
+			seen <- [2]int64{ctx.Actor().ID(), ctx.UID()}
+			return nil, nil
+		})
+		other = testKind(t, n, "arena", 1, ignoreMessage)
+	)
+	if err := k.Expose(1, ActorRoute{Bound: true, Handler: func(c Context) {
+		if err := c.Next(); err != nil {
+			t.Error(err)
+		}
+	}}); err != nil {
+		t.Fatal(err)
 	}
+	setWorking(n)
+	first := testActor(t, k, 1)
+	next := testActor(t, k, 2)
+	independent := testActor(t, other, 1)
+	if err := first.Bind(0); !errors.Is(err, errors.ErrInvalidArgument) {
+		t.Fatal(err)
+	}
+	for _, a := range []*Actor{first, independent} {
+		if err := a.Bind(7); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := first.Bind(8); err != nil {
+		t.Fatal(err)
+	}
+	send := func() {
+		if err := n.router.deliver("gate", "", nil, 1, 7, 1, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		n.router.handle(<-n.router.receive())
+	}
+	send()
+	waitActorReplyRegression(t, start)
+	if err := next.Bind(7); err != nil {
+		t.Fatal(err)
+	}
+	if first.Unbind(7) {
+		t.Fatal("旧绑定误删新目标")
+	}
+	send()
+	if got := waitActorReplyRegression(t, seen); got != [2]int64{2, 7} {
+		t.Fatal(got)
+	}
+	first.RequestStop()
+	close(resume)
+	waitActorReplyRegression(t, first.Done())
+	if got := waitActorReplyRegression(t, seen); got != [2]int64{1, 7} {
+		t.Fatal(got)
+	}
+	if _, err := k.LookupBound(8); !errors.Is(err, errors.ErrNotBindActor) {
+		t.Fatal(err)
+	}
+	if got, err := k.LookupBound(7); got != next || err != nil {
+		t.Fatal("退出误删新绑定")
+	}
+	if got, err := other.LookupBound(7); got != independent || err != nil {
+		t.Fatal("跨 Kind 干扰")
+	}
+	if !next.Unbind(7) || next.Unbind(7) {
+		t.Fatal("重复解绑")
+	}
+}
+
+func TestActorBindRacesStop(t *testing.T) {
+	var (
+		wg sync.WaitGroup
+		n  = newTestNode(t)
+		k  = testKind(t, n, "room", 1, ignoreMessage)
+	)
+	setWorking(n)
+	a := testActor(t, k, 1)
+	for i := range 8 {
+		wg.Go(func() {
+			for range 128 {
+				uid := int64(i%3 + 1)
+				if err := a.Bind(uid); err != nil && !errors.Is(err, errors.ErrActorNotStarted) {
+					t.Error(err)
+				}
+				k.LookupBound(uid)
+				a.Unbind(uid)
+			}
+		})
+	}
+	a.RequestStop()
+	waitActorReplyRegression(t, a.Done())
 	wg.Wait()
-}
-
-// TestSchedulerBindActorRaceDestroy binds concurrently with destroy: after destroy completes, no
-// binding pointing to a destroyed actor may remain in the scheduler.
-func TestSchedulerBindActorRaceDestroy(t *testing.T) {
-	for range 100 {
-		s := newTestScheduler()
-		act := registerTestActor(s, "room", "1")
-
-		var wg sync.WaitGroup
-		wg.Add(2)
-
-		go func() {
-			defer wg.Done()
-			_ = s.bindActor(1001, "room", "1")
-		}()
-
-		go func() {
-			defer wg.Done()
-			act.state.CompareAndSwap(started, destroyed)
-			s.unbindAllActor(act)
-		}()
-
-		wg.Wait()
-
-		if _, ok := s.loadActor(1001, "room"); ok {
-			t.Fatal("relations should not contain destroyed actor")
-		}
+	if len(k.bindings) != 0 || len(k.actors) != 0 {
+		t.Fatal("退出后绑定残留")
 	}
 }
 
-// BenchmarkSchedulerLoadActor simulates a real workload: 99% reading binding relations + 1%
-// bind/unbind.
 func BenchmarkSchedulerLoadActor(b *testing.B) {
-	s := newTestScheduler()
-	registerTestActor(s, "room", "1")
-
-	const uids = 100000
-	for i := range uids {
-		if err := s.bindActor(int64(i)+1, "room", "1"); err != nil {
-			b.Fatalf("bindActor failed: %v", err)
+	n := newTestNode(b)
+	k := testKind(b, n, "room", 1, ignoreMessage)
+	setWorking(n)
+	a := testActor(b, k, 7)
+	if err := a.Bind(1); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got, err := k.LookupBound(1); got != a || err != nil {
+			b.Fatal(err)
 		}
 	}
+}
 
-	var n atomic.Int64
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			seq := n.Add(1)
-			uid := seq%uids + 1
-			if seq%100 == 0 {
-				_ = s.unbindActor(uid, "room")
-				_ = s.bindActor(uid, "room", "1")
-			} else {
-				_, _ = s.loadActor(uid, "room")
-			}
-		}
-	})
+// 只查不能把 Hang、停止或取消解释成缺失。
+func TestActorAdmission(t *testing.T) {
+	n := newTestNode(t)
+	k := testKind(t, n, "role", 1, ignoreMessage)
+	if _, _, err := k.Activate(t.Context(), 1); !errors.Is(err, errors.ErrNodeShutdown) {
+		t.Fatal(err)
+	}
+	setWorking(n)
+	if _, err := n.Proxy().RegisterActorKind("late", 1, nil); err == nil {
+		t.Fatal("运行中注册")
+	}
+	if _, _, err := k.Activate(t.Context(), 0); !errors.Is(err, errors.ErrInvalidArgument) {
+		t.Fatal(err)
+	}
+	a := testActor(t, k, 1)
+	if err := a.Deliver(1, &cluster.Message{Route: 123}); !errors.Is(err, errors.ErrUnregisterRoute) {
+		t.Fatal(err)
+	}
+	n.state.Store(int32(cluster.Hang))
+	if _, err := k.Lookup(2); !errors.Is(err, errors.ErrNodeShutdown) {
+		t.Fatal(err)
+	}
+	if _, _, err := k.Activate(t.Context(), 1); !errors.Is(err, errors.ErrNodeShutdown) {
+		t.Fatal(err)
+	}
+	if err := a.Deliver(1, &cluster.Message{Route: 1}); err == nil {
+		t.Fatal("Hang 接纳新消息")
+	}
 }

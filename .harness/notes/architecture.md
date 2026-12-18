@@ -6,10 +6,10 @@
 
 | 项目 | 基线 |
 | --- | --- |
-| 基线核对日期 | 2026-11-28 |
+| 基线核对日期 | 2026-11-28。2026-12-18 另核对 Node 与 Actor，基于 `22848dc2` 的 A4-B～D 工作区 |
 | 框架版本 | 正式 `v2.6.8` 加 tx 集成扩展 |
 | 上游基线提交 | `75fb214d63bee63cde8e6363124c6fae2f32d37f`（`v2.6.8`） |
-| 维护分支 | `ngnl47/due-for-tx` 的 `feature/tx-integration`；`main` 保留官方 v2.6.8 |
+| 维护分支 | `ngnl47/due-for-tx` 的 `feature/actor-runtime-evaluation`。下文 Actor API 以该分支为准 |
 | 根模块 | `github.com/dobyte/due/v2` |
 | Go 要求 | 当前根模块与子模块声明 `go 1.27.0` |
 | 组织方式 | 多 Go module 单仓库；本次快照包含 30 个 `go.mod` |
@@ -191,7 +191,7 @@ Gate 上没有 Node 那样的游戏路由 handler：接收消息后从 packet �
 | Node 服务组 | Node 的逻辑名称/注册 Alias；UID 的 Node 归属按此名称区分 |
 | Route | 业务路由编号；玩家包通过它选择处理路径 |
 | Seq | 消息序号；用于协议层关联响应，不是资产操作的幂等凭据 |
-| PID | Node 本地 Actor 标识，后文说明；不是全局分布式 Actor 地址 |
+| Kind / ID | 当前 Node 上的类型和实体 ID。实例句柄只指向本地一次激活 |
 
 一名用户可以绑定多个不同服务组的 Node，例如 `player` 与 `battle`；同一服务组记录一个当前 NID。服务组改名会改变定位键的语义，应作为兼容性变更处理。
 
@@ -223,7 +223,7 @@ Gate 内部的 session 支持 push、multicast、broadcast、subscribe、unsubsc
 
 ### 6.1 Node 的运行时组成
 
-Node 内部包含 Router、Trigger、函数任务队列、Scheduler、Proxy、内建 Node RPC server，以及可选的微服务 transport server。Router 承接业务请求，Trigger 承接连接事件，Scheduler 管理本机 Actor；Proxy 将通信与定位细节封装为业务 API。
+Node 内部包含 Router、Trigger、函数任务队列、ActorKind、Proxy、内建 Node RPC server 和可选的微服务 transport server。Router 承接业务请求，Trigger 承接连接事件，ActorKind 持有同类方法和本地实例，Proxy 提供通信与定位 API。
 
 Node 可以仅处理无状态请求，也可以承载玩家、房间和战斗状态。是否采用有状态路由、是否转入 Actor、是否执行异步 I/O 是三个独立选择。
 
@@ -301,7 +301,7 @@ Node 只有一个 `dispatch` goroutine，通过 `select` 消费函数任务、�
 | --- | --- | --- | --- |
 | handler 直接处理 | Node dispatcher | 短逻辑、进程内共享状态调度 | 保持所有相关访问在同一执行域 |
 | `ctx.Task` | 全局任务池，必要时降级到独立 goroutine | 数据库、HTTP 等并发 I/O | 共享业务数据仍需锁、消息回投或其他同步 |
-| `ctx.Next` / `Actor.Next` | 目标 Actor dispatcher | 玩家、房间、战斗的局部状态 | 同 Actor 的消息与函数任务串行，但队列间无统一全序 |
+| `ctx.Next` / `Actor.Deliver` / `Actor.Submit` | 目标 Actor 唯一消费者 | 同实体串行处理请求与事件 | 同一邮箱按实际入队顺序执行，跨实体可并发 |
 
 代码没有用于切换 single/multi/actor 的统一模式开关；一个 Node 可同时使用三种方式。Stateful 仅保证节点亲和性，不自动选择 Actor，也不承诺跨请求互斥事务。
 
@@ -311,53 +311,47 @@ flowchart LR
     D --> S[直接执行短逻辑]
     D -->|ctx.Task：转交 Context| P[任务池 worker]
     D -->|ctx.Next：转交 Context| A[Actor mailbox / dispatcher]
-    P -->|Invoke 或独立消息| D
+    P -->|Proxy.Invoke 或独立消息| D
     A -->|外部 I/O 后回投| A
 ```
 
 ### 7.2 Context 是受管理的短生命周期对象
 
-request、event、middleware 使用对象池。Context version 标记执行阶段，避免旧阶段在对象已经转交后重复回收；它不是任意并发读写的安全屏障。
+request、event、middleware 使用对象池。Router、Trigger 和每个 Actor 的串行分派方分别持有一份 `contextOwner`，同一条中间件链共享 Router 的持有记录。转交后的旧调用栈只检查自己的记录。池对象可能已被下一条消息复用，不能再从其中读取版本或回调链判断归属。
 
-- `ctx.Task` 交出同一个 Context，不自动复制。每个 Context 最多一次 Task，不能与 Next 混用。Task 不返回提交状态，Node 已进入 Shut 时不会调度任务；调用后原 handler 应立即返回，不能依据返回值确认执行。
-- `Actor.Next` 成功后 Context 归 mailbox；失败时撤销阶段变更，所有权仍在调用方。成功后不得继续访问或自行释放原 Context。
+- `ctx.Task` 把同一个 Context 连同已登记的 Defer 交给任务。每个 Context 最多一次 Task，不能与 Next 混用。调用后原 handler 应立即返回。Task 不返回提交状态，Node 已进入 Shut 时不调度，原阶段仍负责收尾。
+- 请求的 `ctx.Next` 在发布前解除 Context 与发送方的关联，写入失败恢复关联，原调用方仍可反馈。成功后旧栈立即返回，消费者独占请求，设置目标 Actor 并清空原 Defer。事件的 `ctx.Next` 投递副本，原事件仍由当前阶段收尾。
 - `Clone` 复制请求元数据；字节与 Buffer 复制内容，普通对象可能通过 JSON 序列化路径克隆；标准 `context.Context` 引用仍共享。
 - Node Context 内部请求消息可能持有池化 Buffer，处理阶段结束时会释放。异步持有 Context 必须采用受支持的转交或复制方式，不能只把接口变量存入业务对象；解析后的业务值是否独立仍需按 codec 和字段类型判断。Client Context 另提供 Data，它返回的内容也受接收 Buffer 生命周期限制。
-- 中间件的 `Next` 决定是否推进，不调用可以短路。中间件对象返回后立即回池，不得捕获它供异步调用。
-- post-route handler 位于最终回收阶段；Task/Actor 转交后它可能在 worker 或 Actor 执行域运行，不能假设始终属于 Node dispatcher。
+- 中间件的 `Next` 决定是否推进，不调用可以短路。进入下层前取好后续需要的值，下层返回时请求可能已转交或回池。中间件对象返回后立即回池，不得捕获它供异步调用。
+- Defer 与 post-route handler 用于收尾，不可再次转交 Context。Task/Actor 转交后收尾可能在 worker 或 Actor 执行域运行。
 
 **业务建议**：handler 内解析为业务值，短暂修改本执行域状态；慢 I/O 只带必要的值和独立超时，在完成后回投结果，同时检查状态版本和对象是否仍存活。
 
-### 7.3 Actor 的寻址与调度
+### 7.3 Actor 装配与寻址
 
-Actor 的 PID 由 `kind/id` 组成，存于当前 Node Scheduler 的本地表中。每个 Actor 拥有消息 mailbox、函数队列、dispatcher、Processor、用户绑定与处理器。框架没有对应的跨 Node Actor 注册、持久 mailbox 或自动迁移协议。
+- 启动前串行调用 `Proxy.RegisterActorKind(name, capacity, counters)`、`AddMethod` 和可选的 `Expose`。方法默认仅供本地调用，Expose 在已有 Router 上声明入口，装配时绑定 Handler。启动后方法表只读，同一 Handler 可并发服务多个实体，通过 `ctx.Actor().ID()` 取得实体身份，`ctx.UID()` 保留消息携带的 UID。
+- `Lookup` 只查已有实例。`ErrNotFoundActor` 只表示查找时本地缺失，停止中、节点关闭或输入无效均单独拒绝。宿主与创建权限由调用方核验。`Activate(ctx, id)` 返回本代句柄及是否本次新建。Work 可新建，Busy 仅可复用，未命中时直接返回 `ErrNodeBusy`，Hang 和 Shut 拒绝。每个 Kind、ID 同时最多一个执行者。
+- 可选的 `ActorCounters` 只在实例表插入和移除时执行内存递增，必须无阻塞、无回调。自停与正常关闭共用同一移除点。复用、拒绝和重复停止不计数。
+- 仅 Debug 级别按 Kind 和实体 ID 记录一次消费开始（`ready`）和清队结束（`unloaded`）。日志在实例表锁外写入。实际移除以 `Done` 和移除计数为准，进程退出与数据持久化另行核验。
+- 请求入口先检查来源，再调用 `ctx.Next`。默认按传输 UID 直接查实体，`Bound` 入口按玩家 UID 查本 Kind 的显式绑定。换绑只影响后续寻址，旧句柄解绑不会删除新目标。事件入口调用 `Next` 时只对订阅该事件的 Kind 快照已有实例并投递副本，按订阅实例数产生开销。
+- `Actor.Push` 经 Node Router 携带源实例，回复定向交给本代。`Actor.Deliver` 直接投递且不带源实例，防止应答环。旧句柄失效后不会转投同 ID 后继。
 
-请求经 Scheduler 按 `Route → Kind`、`UID + Kind → Actor` 定位；同一 UID 可绑定多个 Kind，每个 Kind 对应一个当前 Actor。请求缺少 UID、路由映射或绑定时返回具体错误。
+### 7.4 单邮箱与停止
 
-事件 `ctx.Next` 只向注册了该事件的可调度 Actor 投递：Scheduler 维护 `Event → Actor` 订阅索引，为订阅者 Clone 后投递，不扫描全部 Actor，也不是自动只发给该 UID 绑定的 Actor。连接事件广播的业务过滤、订阅者数量带来的扇出成本仍应由业务控制。
+每个实例一个有界邮箱及一个执行协程。请求、事件副本和本地调用共用这一邮箱。`ctx.Next` 和 `Deliver` 不等空位，满载返回 `ErrActorMailboxFull`。`Submit` 携带独占载荷与本地完成出口，只有调用方提供期限时才可等待空位。取消或停止会唤醒等待写入者。禁止同步依赖成环，Actor 无函数队列、Invoke、自重入和定时器。`Proxy.Invoke`、`AfterFunc`、`AfterInvoke` 保留 Node 级语义。
 
-多个 Kind 不应竞争同一 Route 的映射。Actor 创建后的动态处理器注册通过任务队列提交，API 返回并不一定意味着路由已生效；需要明确的初始化完成屏障。
+~~~text
+提交失败 → 提交方仍持有载荷，自行反馈
+提交成功 → 消费者检查开工条件 → 执行或跳过 → 结算 → Defer / PostRoute / 回池
+RequestStop → 唤醒写者 → 已开工者完成 → 等在途写入结束 → 清队 → 移除本代、归还计数、关闭 Done
+~~~
 
-### 7.4 Invoke、Timer 与销毁边界
+`Submit` 被接纳后回调一次，区分未开工、正常返回（含业务错误）和 panic（业务结果未知）。回调不能等待调用者在线。响应字节须在串行域内独立编码。公开入口的 `Discard` 只处理该入口成功交付后未开工的请求，本地直投不继承该回调。转交与停止重叠时，以入队是否成功决定所有权。
 
-| API | 已实现语义 |
-| --- | --- |
-| `Proxy.Invoke` | 回 Node 函数队列；默认不等待 |
-| `Actor.Invoke` | 回 Actor 函数队列；默认不等待 |
-| `ctx.Invoke` | 根据当前 Actor 归属选择执行域 |
-| `Invoke(..., true)` | 等待函数完成；同 dispatcher 内检测到自调用则直接执行 |
-| `AfterFunc` | timer goroutine 执行，不自动保持 Node/Actor 串行状态约束 |
-| `AfterInvoke` | 定时后回到指定 Node/Actor 执行域 |
+`RequestStop` 幂等，不占用邮箱位置，允许自停。需要确认退出的外部调用方在锁外等待 `Done`，当前 Handler 不可等待自己。框架不判断业务对象何时创建、何时终结或是否持久化成功。
 
-同队列自等待防护不能解决 Node 与 Actor 互相同步等待的循环；入队超时也不限制已入队函数的执行时长。跨执行域应优先采用异步请求和结果回投。
-
-Actor Init/Start/Destroy 生命周期回调不是全部在 Actor dispatcher 中执行。当前 `Actor.destroy` 关闭队列并清理剩余 Context，但没有 join dispatcher 或等待已运行 handler；Processor.Destroy 可在调用方执行。Node Destroy 也没有自动遍历并销毁所有 Actors。
-
-**业务建议**：先在 Actor 执行域标记业务终结、停止新工作、保存数据并处理状态版本，再由受控路径销毁；不要把 Destroy 当成“mailbox 全部处理完毕”的屏障。Actor 对象及 Timer 都应按一次生命周期管理。
-
-`Actor.Push` 先经 Node Router，携带源 Actor PID；回复定向回发送 Actor。直接 `Actor.Deliver` 不保留该源 PID，防止应答再次反馈同一 Actor。这是异步消息机制，不是自动等待应答的 Actor Ask。
-
-源码：[cluster/node/node.go](../../cluster/node/node.go)、[cluster/node/context.go](../../cluster/node/context.go)、[cluster/node/request.go](../../cluster/node/request.go)、[cluster/node/event.go](../../cluster/node/event.go)、[cluster/node/middleware.go](../../cluster/node/middleware.go)、[cluster/node/scheduler.go](../../cluster/node/scheduler.go)、[cluster/node/actor.go](../../cluster/node/actor.go)、[cluster/node/timer.go](../../cluster/node/timer.go)。
+源码：[cluster/node/node.go](../../cluster/node/node.go)、[cluster/node/context.go](../../cluster/node/context.go)、[cluster/node/request.go](../../cluster/node/request.go)、[cluster/node/event.go](../../cluster/node/event.go)、[cluster/node/middleware.go](../../cluster/node/middleware.go)、[cluster/node/actor_kind.go](../../cluster/node/actor_kind.go)、[cluster/node/actor.go](../../cluster/node/actor.go)、[cluster/node/timer.go](../../cluster/node/timer.go)。
 
 ## 8. 玩家协议、网络后端与缓冲区所有权
 
@@ -534,7 +528,7 @@ etcd watcher 默认约每 5 分钟全量校正；etcd/Consul 的 Services 在 ma
 | 实例地址/能力 | Registry；回答 NID/GID 对应哪个服务端点 |
 | 实体网关归属 | Redis String；回答 UID 当前对应哪个 GID |
 | 实体节点归属 | Redis Hash，以 Node 服务组为 field；回答 UID 在某组对应哪个 NID |
-| Actor 绑定 | Node 本地 Scheduler；回答 UID+Kind 对应哪个本机 Actor |
+| Actor 绑定 | 本地 ActorKind 按玩家 UID 记录目标实例，仅需间接寻址的入口使用 |
 
 Locator 已恢复原生 `uid int64` 与 Event.UID。类别隔离使用 Redis Locator 的静态前缀，复用客户端；原生用户缓存不再承担 Key.Kind 筛选。Redis 实现保留独立 `BindNodeIfAbsent` 扩展，以 Lua 原子返回已有或新建宿主，不覆盖原生 BindNode 的显式覆盖语义。完整 API、存储及升级边界见 [Locator](../../locate/README.md)。
 
@@ -636,7 +630,7 @@ Memcache 实现采用 Add、CAS 和秒级到期；部分底层 API 不透传 ctx
 | --- | --- | --- |
 | Node 函数任务队列 | 4096，写超时 0 | 回到 Node 执行域的任务 |
 | Node 路由请求/事件队列 | 各 10240，写超时 0 | 两个独立队列，不共享全序 |
-| Actor 函数/消息队列 | 各 1024，写超时 3 秒 | 每 Actor 的局部队列 |
+| Actor 邮箱 | 登记 Kind 时显式指定正容量 | 每个活跃实例一条有界通道。普通消息满载立即拒绝 |
 | DRPC 出站连接池 | 每地址 5 条 | 调用方进程各自持有 |
 | DRPC 出站命令队列 | 每连接 4096，写超时 0 | 多连接总积压可能远大于 4096 |
 | Gate/Node 内建 DRPC server 回包队列 | 每连接 128，写超时 0（实现最低容量 128） | 当前创建 server 未传入上述出站队列参数 |
@@ -644,14 +638,14 @@ Memcache 实现采用 Add、CAS 和秒级到期；部分底层 API 不透传 ctx
 | 默认 task pool | 100000，非阻塞提交 | ants 实现；拒绝时便捷 Add 可降级 goroutine |
 | 公网 TCP 写队列 | 1024 | 其他协议各自核对 |
 
-0 写超时表示队满后阻塞等待，不是立即失败。队列的 Done 在消费者取出时归还容量，不代表 handler 已完成；sentinel/Wait 也只是局部队列协议，不是数据库或业务确认。
+通用 queue 的 0 写超时表示队满后阻塞等待，不是立即失败。队列的 Done 在消费者取出时归还容量，不代表 handler 已完成；sentinel/Wait 也只是局部队列协议，不是数据库或业务确认。
 
 全局 `task.Add` 在池满或不可用时降级到独立 goroutine，因此 pool size 不是硬并发上限。需要硬限制的数据库/HTTP/交易入口应另设 admission、信号量、任务组限制或业务拒绝策略。
 
 ### 13.2 背压传播
 
 ```text
-Node/Actor 处理变慢
+Node dispatcher 处理变慢
 → 下游消息队列积压或入队阻塞
 → DRPC 读 handler 停顿
 → TCP 接收/发送停顿
@@ -660,7 +654,7 @@ Node/Actor 处理变慢
 → 玩家侧延迟、写积压或断线
 ```
 
-有界队列限制局部内存增长，但链路默认无限入队等待可能拉长整体时延。短时背压有助于保护下游；持续过载应通过业务限流、明确超时和负载反馈治理，不能只增大所有队列。
+Actor 普通投递满载立即拒绝，单个热点邮箱不会让 Router 等待空位。上述路径仍可能发生在 Node 自身的通用队列。有界队列限制局部内存增长，但链路默认无限入队等待可能拉长整体时延。短时背压有助于保护下游；持续过载应通过业务限流、明确超时和负载反馈治理，不能只增大所有队列。
 
 ### 13.3 容量估算与优化取舍
 
@@ -672,7 +666,7 @@ Node/Actor 处理变慢
 
 热路径采用缓冲池、请求池、组合 Buffer、批量写、原子发布路由表、分片位置缓存和预计算 wrr。这些手段减少分配、锁竞争与系统调用，同时提高所有权管理、参数治理和生命周期处理的复杂度。
 
-源码：[core/queue/queue.go](../../core/queue/queue.go)、[core/queue/tasker.go](../../core/queue/tasker.go)、[task/pool.go](../../task/pool.go)、[task/options.go](../../task/options.go)、[cluster/node/options.go](../../cluster/node/options.go)、[cluster/node/actor_options.go](../../cluster/node/actor_options.go)、[cluster/gate/options.go](../../cluster/gate/options.go)。
+源码：[core/queue/queue.go](../../core/queue/queue.go)、[core/queue/tasker.go](../../core/queue/tasker.go)、[task/pool.go](../../task/pool.go)、[task/options.go](../../task/options.go)、[cluster/node/options.go](../../cluster/node/options.go)、[cluster/node/actor_kind.go](../../cluster/node/actor_kind.go)、[cluster/gate/options.go](../../cluster/gate/options.go)。
 
 ## 14. 停服、滚动更新与状态迁移
 
@@ -681,11 +675,11 @@ Node/Actor 处理变慢
 | 角色 | Close 阶段 | Destroy 阶段 | 不能据此推导 |
 | --- | --- | --- | --- |
 | Gate | Hang + 注册刷新，拒绝新连接，等待已有会话断开 | 注销、停止内外网服务、取消 context | 自动迁移旧 socket 或主动让全部玩家离线 |
-| Node | Hang + 注册刷新、Close hooks、等待 counter，正常完成后 Shut | 兜底转 Shut、关闭队列/服务、等待 dispatcher、清理 | Close 等全部 Router/Trigger 消息处理完；自动销毁全部 Actor |
+| Node | Hang、通知 Actor 停止、刷新注册、执行 Close Hook，等待计数归零后 Shut | 兜底通知停止、关闭队列和服务、等待 Node dispatcher、清理 | Router/Trigger 已全部执行、业务实体已销毁或数据已持久化 |
 | Mesh | Hang + 注册刷新、Close hooks | 注销、停止 transport server、取消 context | 强制摘除所有 RPC、新旧连接无缝迁移 |
 | Client | 状态切换与 Close hooks | 关闭连接、清表、取消 context | 默认完整的重登录与业务状态恢复 |
 
-Node counter 包含登记的 Invoke、Node 定时器、ctx.Task、默认 wait Actor、归属本节点的用户；不以入站路由/事件积压量为完成条件。长期用户绑定、未销毁 Actor 或长 Timer 会持续阻塞 Close。Destroy 清理剩余消息与等待者，也不提供业务副作用原子完成屏障。
+Node 的等待计数覆盖 Invoke、Node 定时器、Proxy.Task、ctx.Task、每个活跃 Actor 和归属本节点的用户。Close 在登记锁内进入 Hang 并为本次关闭登记一次，锁外通知所有 Actor 停止、刷新注册并运行 Hook，随后归还这次登记。即使空闲 Actor 先退出，Hook 仍能登记收尾任务。最后一次归还通过 `tryFinishClose` 在登记锁内复核零值后才允许 Hang → Shut。未结束的 Handler、长期用户绑定或长 Timer 仍会阻塞正常关闭。入站路由和事件积压不参与计数，Destroy 强制解除等待不能证明业务已完成。
 
 ### 14.2 推荐滚动流程
 
@@ -694,7 +688,7 @@ Node counter 包含登记的 Invoke、Node 定时器、ctx.Task、默认 wait Ac
 1. 启动新实例，核验依赖、服务监听和业务 readiness，再允许承担新业务。
 2. 在入口调度/LB/readiness 摘除旧实例；更新 Due 状态并检查发现传播。
 3. Node 不再分配新玩家/房间，保留对现有绑定用户的受控服务；Mesh 额外阻断新 RPC，避免 Hang fallback。
-4. Close hook 处理存量业务、保存状态、停止长 Timer、解绑/迁移用户、终结 Actor。
+4. 依赖 Actor 的业务交接须在 Close 前完成。Close Hook 处理其余收尾、停止长 Timer、解绑或迁移用户，不能依赖向已停的 Actor 投递。
 5. 在业务期限内核验排空条件；到达总期限时采取明确的降级或断线策略。
 6. 由 Destroy 注销并释放资源；检查旧定位、连接和后台任务是否残留。
 
@@ -753,7 +747,7 @@ Gate 扩容主要承接新连接；客户端重连后重新登录和绑定，不
 
 推荐登录链路：未绑定连接进入公开登录路由 → 服务端验证 Token → 确定 UID 与 generation → BindGate → 协调选定 Node owner/加载状态 → BindNode 与本地 Actor 绑定 → 返回业务快照。框架提供其中的通信和绑定工具，账号校验、owner 选择与一致性控制由业务实现。
 
-Stateful 路由以 UID 定位，Room Actor 以本地 Kind/ID 组织状态，两者不是同一层。将房间成员绑定到同一 battle NID后，还需 Scheduler 用户绑定才能 `ctx.Next` 到房间 Actor；跨 Node 房间操作要经 Node 路由，而不是直接传本地 PID。
+Stateful 路由按 UID 定位节点。玩家和目标实体 ID 不同时，可在目标 Kind 内使用 `Actor.Bind` 并将入口设为 `Bound`。跨 Node 操作经服务寻址和通信接口，本地句柄不跨进程。
 
 ### 16.3 部署原则
 
@@ -813,8 +807,8 @@ request ID、UID、room ID、GID/NID、Route、generation 用于日志和追踪�
 | 测试入口 | 关注点 |
 | --- | --- |
 | [node_extra_lifecycle_test.go](../../cluster/node/node_extra_lifecycle_test.go) | 生命周期、状态迁移和等待计数 |
-| [scheduler_test.go](../../cluster/node/scheduler_test.go) | Actor 用户绑定、并发分片与销毁竞态 |
-| [actor_queue_regression_test.go](../../cluster/node/actor_queue_regression_test.go) | mailbox 计数、满队列超时与 timer 分配 |
+| [actor_runtime_test.go](../../cluster/node/actor_runtime_test.go)、[scheduler_test.go](../../cluster/node/scheduler_test.go) | 首包、激活、提交结算、停止、换代与用户绑定 |
+| [actor_queue_regression_test.go](../../cluster/node/actor_queue_regression_test.go) | 满载拒绝、写者超时、取消、停止与队列往返分配 |
 | [actor_reply_regression_test.go](../../cluster/node/actor_reply_regression_test.go) | Actor 回包避免循环反馈 |
 | [request_test.go](../../cluster/node/request_test.go) | Clone、字节复制与缓存回收 |
 | [packer_extra_test.go](../../packet/packer_extra_test.go) | 位宽、长度、心跳、错误输入 |
@@ -831,7 +825,7 @@ request ID、UID、room ID、GID/NID、Route、generation 用于日志和追踪�
 2. **集成测试**：真实 Gate→Node→Client、UID换绑、跨 Gate 推送、不同 Registry/transport 配置。
 3. **并发验证**：race 检查、广播共享缓冲、迁移与解绑竞态、销毁与在途 handler、跨执行域调用。
 4. **故障演练**：断开 Redis/Registry/DRPC、阻塞握手和写入、重复请求、进程崩溃、watch 恢复与缓存校正。
-5. **停服演练**：长期连接、默认 wait Actor、长 Timer、Hang fallback、总期限与强制终止后的恢复。
+5. **停服演练**。覆盖长期连接、已开工 Actor、长 Timer、Hang fallback、总期限与强制终止后的恢复。
 6. **容量压测**：真实业务 handler、房间分布、慢客户端、payload 大小和下游延迟；记录硬件、Go版本、并发、错误率和尾延迟。
 
 当前 `.github/workflows/go.yml` 使用 Go 1.27.x，在根模块运行 build、test/coverage，并提供 etcd/Consul/Redis。根目录 `go test ./...` 不涵盖嵌套模块，生产质量门禁应逐模块运行适用检查并提供对应中间件。不能以根 coverage 代替所有网络和供应商插件的质量结论。
@@ -856,7 +850,7 @@ request ID、UID、room ID、GID/NID、Route、generation 用于日志和追踪�
 
 1. **DRPC GetState 空载荷**：`EncodeGetStateReq` 只写公共头；`ServerConn.read` 当前跳过长度为 0 的私有负载，因此按静态路径该请求不会进入状态 handler。已有 API 不等于完整可用链路，依赖前需复现、修复和回归验证。
 2. **端到端 deadline**：Builder 有 DialTimeout 配置，但部分建连/握手和 Call 入队等待没有同一硬截止时间覆盖；应专项验证半开连接、队满和握手不回包。
-3. **Actor 终结屏障**：destroy 不等待正在运行的 handler，生命周期回调并非全部串行；需业务终结协议，或后续明确 drain/join 契约。
+3. **业务终局与 Actor 退出**。`Done` 可确认本代通信实例已收尾，应用仍应单独核验业务执行器、外部任务和持久化完成。
 4. **配置删除与优先级**：动态合并不等于快照替换；Source 同名、删除和空值应有明确可测试语义。
 5. **消息可靠性**：DRPC 队列恢复与总线 ACK 不是业务提交确认；关键数据链路应先补幂等、持久化和恢复协议。
 
@@ -878,7 +872,7 @@ request ID、UID、room ID、GID/NID、Route、generation 用于日志和追踪�
 | 连接到 UID 怎样绑定 | `cluster/gate/provider.go`、`cluster/gate/session.go`、`locate/redis/` |
 | 某 Route 为何选择该 Node | `cluster/node/router.go`、`internal/link/node.go`、`internal/dispatcher/` |
 | handler 在哪个执行域运行 | `cluster/node/node.go`、`request.go`、`actor.go`、`task/pool.go` |
-| Actor 为何找不到或不能销毁 | `cluster/node/scheduler.go`、`actor_options.go`、`actor.go` |
+| Actor 查找与退出 | `cluster/node/actor_kind.go`、`actor.go`、`node.go` |
 | 消息为何成功返回但未到达 | `network/conn.go`、`internal/transporter/{node,gate}/client.go`、DRPC pending/queue |
 | 数据包为何溢出或解不开 | `packet/options.go`、`packer.go`、`encoding/`、`crypto/` |
 | 超时、重连及内存回收 | `internal/transporter/internal/drpc/`、`core/buffer/`、`core/queue/` |

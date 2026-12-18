@@ -26,8 +26,6 @@ func TestProxyShutPaths(t *testing.T) {
 		{"UnbindGate", func() error { return p.UnbindGate(ctx, 2) }},
 		{"BindNode", func() error { return p.BindNode(ctx, 2) }},
 		{"UnbindNode", func() error { return p.UnbindNode(ctx, 2) }},
-		{"BindActor", func() error { return p.BindActor(2, "room", "1") }},
-		{"UnbindActor", func() error { return p.UnbindActor(2, "room") }},
 		{"Push", func() error { return p.Push(ctx, &cluster.PushArgs{}) }},
 		{"Disconnect", func() error { return p.Disconnect(ctx, &cluster.DisconnectArgs{}) }},
 		{"Subscribe", func() error { return p.Subscribe(ctx, &cluster.SubscribeArgs{}) }},
@@ -123,16 +121,6 @@ func TestProxyShutPaths(t *testing.T) {
 			t.Fatalf("expect ErrNodeShutdown, got %v", err)
 		}
 	})
-	t.Run("Spawn", func(t *testing.T) {
-		if _, err := p.Spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("1")); !errors.Is(err, errors.ErrNodeShutdown) {
-			t.Fatalf("expect ErrNodeShutdown, got %v", err)
-		}
-	})
-	t.Run("Kill", func(t *testing.T) {
-		if p.Kill("room", "1") {
-			t.Fatal("expect kill to report false on a shut node")
-		}
-	})
 	t.Run("NewMeshClient", func(t *testing.T) {
 		if _, err := p.NewMeshClient("direct://127.0.0.1:1"); !errors.Is(err, errors.ErrNodeShutdown) {
 			t.Fatalf("expect ErrNodeShutdown, got %v", err)
@@ -157,9 +145,6 @@ func TestProxyUnguardedShutCalls(t *testing.T) {
 
 	if p.HasNode("nid") {
 		t.Fatal("no node should be found")
-	}
-	if _, ok := p.Actor("room", "1"); ok {
-		t.Fatal("no actor should be found")
 	}
 	if p.Router() == nil || p.Trigger() == nil {
 		t.Fatal("router and trigger should not be nil")
@@ -234,21 +219,6 @@ func TestProxyWorkingPaths(t *testing.T) {
 
 	if list, err := p.FetchNodeList(ctx, cluster.Work); err != nil || len(list) != 0 {
 		t.Fatalf("unexpected node list: %v/%v", list, err)
-	}
-
-	// Actor binding with a registered actor.
-	registerTestActor(n.scheduler, "room", "1")
-	if err := p.BindActor(100, "room", "1"); err != nil {
-		t.Fatalf("bind actor failed: %v", err)
-	}
-	if err := p.UnbindActor(100, "room"); err != nil {
-		t.Fatalf("unbind actor failed: %v", err)
-	}
-	if _, ok := p.Actor("room", "1"); !ok {
-		t.Fatal("actor should exist")
-	}
-	if p.Kill("missing", "1") {
-		t.Fatal("killing a missing actor should report false")
 	}
 
 	// Error paths of the gate and node calls (no endpoint is registered).
@@ -394,29 +364,6 @@ func TestProxyAfterFunc(t *testing.T) {
 
 	if _, err = n.Proxy().AfterInvoke(time.Millisecond, func() {}); err != nil {
 		t.Fatalf("after invoke failed: %v", err)
-	}
-}
-
-// TestProxySpawnAndKill verifies the actor management helpers of a proxy.
-func TestProxySpawnAndKill(t *testing.T) {
-	n := newTestNode(t)
-	setWorking(n)
-
-	act, err := n.Proxy().Spawn(newStubProcessorCreator(), WithActorKind("room"), WithActorID("1"))
-	if err != nil {
-		t.Fatalf("spawn failed: %v", err)
-	}
-	if act == nil {
-		t.Fatal("actor should not be nil")
-	}
-	if _, ok := n.Proxy().Actor("room", "1"); !ok {
-		t.Fatal("actor should be registered")
-	}
-	if !n.Proxy().Kill("room", "1") {
-		t.Fatal("expect the actor to be killed")
-	}
-	if n.Proxy().Kill("room", "1") {
-		t.Fatal("the second kill should report false")
 	}
 }
 

@@ -50,7 +50,7 @@ func TestNodeHandleRequestsDrainsInOrder(t *testing.T) {
 	})
 
 	for seq := int32(0); seq < 3; seq++ {
-		if err := n.router.deliver("", "", "", 1, 0, seq, route, []byte("x")); err != nil {
+		if err := n.router.deliver("", "", nil, 1, 0, seq, route, []byte("x")); err != nil {
 			t.Fatalf("deliver failed: %v", err)
 		}
 	}
@@ -153,13 +153,14 @@ func TestRouterDeliverAndReceive(t *testing.T) {
 		n := newTestNode(t)
 		r := n.router
 
-		if err := r.deliver("gate-1", "node-2", "actor-1", 11, 22, 33, 44, []byte("hi")); err != nil {
+		sender := &Actor{}
+		if err := r.deliver("gate-1", "node-2", sender, 11, 22, 33, 44, []byte("hi")); err != nil {
 			t.Fatalf("deliver failed: %v", err)
 		}
 
 		select {
 		case req := <-r.receive():
-			if req.gid != "gate-1" || req.nid != "node-2" || req.pid != "actor-1" {
+			if req.gid != "gate-1" || req.nid != "node-2" || req.sender != sender {
 				t.Fatalf("unexpected ids: %+v", req)
 			}
 			if req.cid != 11 || req.uid != 22 || req.seq != 33 || req.route != 44 {
@@ -179,7 +180,7 @@ func TestRouterDeliverAndReceive(t *testing.T) {
 		}))
 		r := n.router
 
-		if err := r.deliver("", "", "", 0, 0, 0, 0, nil); err != nil {
+		if err := r.deliver("", "", nil, 0, 0, 0, 0, nil); err != nil {
 			t.Fatalf("deliver failed: %v", err)
 		}
 
@@ -196,7 +197,7 @@ func TestRouterDeliverAndReceive(t *testing.T) {
 
 		r.close()
 
-		if err := r.deliver("", "", "", 0, 0, 0, 0, nil); err == nil {
+		if err := r.deliver("", "", nil, 0, 0, 0, 0, nil); err == nil {
 			t.Fatal("expect an error when delivering to a closed queue")
 		}
 	})
@@ -207,7 +208,7 @@ func TestRouterClean(t *testing.T) {
 	n := newTestNode(t)
 	r := n.router
 
-	if err := r.deliver("", "", "", 0, 0, 0, 0, []byte("x")); err != nil {
+	if err := r.deliver("", "", nil, 0, 0, 0, 0, []byte("x")); err != nil {
 		t.Fatalf("deliver failed: %v", err)
 	}
 

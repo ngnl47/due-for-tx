@@ -635,3 +635,128 @@ func TestNodeDestroyClosesLinkers(t *testing.T) {
 		t.Fatalf("expect ErrClientClosed for the gate linker after destroy, got %v", err)
 	}
 }
+
+// 在旧 Kind 归零后启动新 Kind，再在 Hang 下提交任务。两次退出复核都必须看到当前登记。
+func TestNodeCloseRechecksWaits(t *testing.T) {
+	var (
+		n       = newTestNode(t)
+		entered = make(chan struct{})
+		release = make(chan struct{})
+		closed  = make(chan struct{})
+	)
+	t.Cleanup(n.Destroy)
+	n.Proxy().AddHookListener(cluster.Close, func(p *Proxy) {
+		if err := p.Task(func() {
+			close(entered)
+			<-release
+		}); err != nil {
+			t.Error(err)
+		}
+	})
+	var (
+		running = make(chan struct{})
+		finish  = make(chan struct{})
+		role    = testKind(t, n, "role", 1, ignoreMessage)
+		room    = testKind(t, n, "room", 1, func(Context, any) ([]byte, error) { close(running); <-finish; return nil, nil })
+	)
+	setWorking(n)
+	old := testActor(t, role, 1)
+	old.RequestStop()
+	waitActorReplyRegression(t, old.Done())
+	if n.counter.Load() != 0 {
+		t.Fatal("首个实例未正常归零")
+	}
+	next := testActor(t, room, 1)
+	if err := next.Deliver(1, &cluster.Message{Route: 1}); err != nil {
+		t.Fatal(err)
+	}
+	waitActorReplyRegression(t, running)
+	go func() {
+		n.Close()
+		close(closed)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		close(finish)
+		t.Fatal("Hang 下任务未启动")
+	}
+
+	check := func(want int64) {
+		t.Helper()
+		n.tryFinishClose()
+		// 任务已经开始时 Hook 可能仍在返回，关闭流程本身最多另占一次登记。
+		if got := n.counter.Load(); n.getState() != cluster.Hang || got < want || got > want+1 {
+			t.Errorf("提前结束等待，状态 %v 计数 %d，期望 Hang 且至少有 %d 项工作", n.getState(), got, want)
+		}
+	}
+	check(2)
+	close(finish)
+	waitActorReplyRegression(t, next.Done())
+	check(1)
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("最后一个任务完成后 Close 仍在等待")
+	}
+	if n.getState() != cluster.Shut || n.counter.Load() != 0 || n.doAddWait() {
+		t.Fatal("正常退出后应归零并拒绝新登记")
+	}
+}
+
+// Hang 下最后一次退出判断和登记只能有一方先成功。登记成功时不允许提前关闭。
+func TestNodeCloseRacesWaitRegistration(t *testing.T) {
+	for range 256 {
+		var (
+			n          = &Node{done: make(chan struct{})}
+			registered = make(chan bool, 1)
+			start      = make(chan struct{})
+		)
+		n.state.Store(int32(cluster.Hang))
+		go func() {
+			<-start
+			registered <- n.doAddWait()
+		}()
+		close(start)
+		n.tryFinishClose()
+		if <-registered {
+			if n.getState() != cluster.Hang || !n.doDoneWait() {
+				t.Fatal("遗漏了已成功登记的任务")
+			}
+		}
+		if n.counter.Load() != 0 || n.getState() != cluster.Shut {
+			t.Fatal("登记与退出未正确结算")
+		}
+	}
+}
+
+// 自动停止空闲 Actor 可能先于 Close Hook 收尾，不能让最后一个实例归还计数时提前关闭 Node。
+func TestNodeCloseHookAfterActorRetired(t *testing.T) {
+	var (
+		a    *Actor
+		n    = newTestNode(t)
+		k    = testKind(t, n, "role", 1, ignoreMessage)
+		task = make(chan struct{})
+	)
+	n.Proxy().AddHookListener(cluster.Close, func(p *Proxy) {
+		select {
+		case <-a.Done():
+		case <-time.After(3 * time.Second):
+			t.Error("关闭未通知空闲实例退出")
+			return
+		}
+		if err := p.Task(func() { close(task) }); err != nil {
+			t.Errorf("最后一个 Actor 退出时打断了 Close Hook 的合法任务登记 %v", err)
+		}
+	})
+	setWorking(n)
+	a = testActor(t, k, 1)
+	n.Close()
+	select {
+	case <-task:
+	default:
+		t.Error("关闭返回前没有完成 Hook 任务")
+	}
+}

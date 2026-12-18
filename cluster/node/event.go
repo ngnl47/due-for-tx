@@ -2,27 +2,21 @@ package node
 
 import (
 	"context"
-	"sync/atomic"
-	"time"
 
 	"github.com/dobyte/due/v2/cluster"
-	"github.com/dobyte/due/v2/core/chains"
 	"github.com/dobyte/due/v2/errors"
-	taskpool "github.com/dobyte/due/v2/task"
 	"github.com/dobyte/due/v2/transport"
 )
 
 // event is an event context.
 type event struct {
-	node    *Node                 // Node server
-	ctx     context.Context       // Context
-	gid     string                // Gateway ID
-	cid     int64                 // Connection ID
-	uid     int64                 // User ID
-	event   cluster.Event         // Event type
-	version atomic.Int32          // Object version
-	chain   *chains.Chain         // Defer call chain
-	actor   atomic.Pointer[Actor] // Current actor
+	contextState
+	node  *Node           // Node server
+	ctx   context.Context // Context
+	gid   string          // Gateway ID
+	cid   int64           // Connection ID
+	uid   int64           // User ID
+	event cluster.Event   // Event type
 }
 
 // GID returns the gateway ID.
@@ -70,37 +64,6 @@ func (e *event) Parse(v any) error {
 	return errors.NewError(errors.ErrIllegalOperation)
 }
 
-// Defer adds a deferred call to the call stack.
-//
-// This method behaves like the go defer statement and its scope is limited to the current handler
-// function, so it is recommended over go defer. The difference is that Defer allows the call stack
-// to be cancelled. The stack is cancelled automatically when Task or Next is called, and it can
-// also be cancelled manually with Cancel. The optional bottom controls whether fn is pushed to the
-// bottom of the stack.
-func (e *event) Defer(fn func(), bottom ...bool) {
-	if e.chain == nil {
-		e.chain = chains.NewChain()
-	}
-
-	if len(bottom) > 0 && bottom[0] {
-		e.chain.AddToTail(fn)
-	} else {
-		e.chain.AddToHead(fn)
-	}
-}
-
-// Cancel cancels the defer call stack.
-func (e *event) Cancel() {
-	e.releaseDefer()
-}
-
-// compareVersionExecDefer executes the defer call stack when the version matches.
-func (e *event) compareVersionExecDefer(version int32) {
-	if e.chain != nil && e.version.Load() == version {
-		e.chain.FireHead()
-	}
-}
-
 // Clone clones the context.
 func (e *event) Clone() Context {
 	c := e.node.evtPool.Get().(*event)
@@ -109,45 +72,42 @@ func (e *event) Clone() Context {
 	c.uid = e.uid
 	c.ctx = e.ctx
 	c.event = e.event
-	c.actor.Store(e.actor.Load())
+	c.actor = e.Actor()
 
 	return c
 }
 
-// Task submits a task.
-//
-// It automatically cancels every function in the defer call stack.
-//
-// Task must be called at most once per context and must not be combined with Next. The task
-// shares the context object, which is recycled and has its fields cleared once the latest stage
-// finishes; overlapping stages would otherwise observe a cleared context.
+// Task 将当前上下文交给异步任务。
 func (e *event) Task(fn func(ctx Context)) {
-	if !e.node.doAddWait() {
-		return
-	}
-
-	version := e.incrVersion()
-
-	e.recoverDefer()
-
-	taskpool.Add(func() {
-		defer func() {
-			e.compareVersionExecDefer(version)
-
-			e.compareVersionRecycle(version)
-
-			e.node.doDoneWait()
-		}()
-
-		fn(e)
-	})
+	submitContextTask(e.node, e, fn)
 }
 
-// Next dispatches the message down.
-//
-// It automatically cancels every function in the defer call stack.
+// Next 仅为订阅此事件的 Kind 快照已有实例。每个消费者独占一份事件，不等待邮箱。
 func (e *event) Next() error {
-	return e.node.scheduler.dispatch(e)
+	for _, kind := range e.node.kinds {
+		if kind.events[e.event] == nil {
+			continue
+		}
+		kind.mu.RLock()
+		actors := make([]*Actor, 0, len(kind.actors))
+		for _, a := range kind.actors {
+			actors = append(actors, a)
+		}
+		kind.mu.RUnlock()
+		for _, a := range actors {
+			clone := e.Clone()
+			if err := a.send(clone, false); err != nil {
+				clone.release()
+			}
+		}
+	}
+	return nil
+}
+
+func (e *event) runActor(start bool) {
+	if start {
+		safeCallContextHandler(e.Actor().kind.events[e.event], e)
+	}
 }
 
 // Proxy returns the node proxy.
@@ -268,67 +228,6 @@ func (e *event) Unsubscribe(channel string, uids ...int64) error {
 	}
 }
 
-// BindActor binds an actor.
-func (e *event) BindActor(kind, id string) error {
-	return e.node.scheduler.bindActor(e.uid, kind, id)
-}
-
-// UnbindActor unbinds the actor.
-func (e *event) UnbindActor(kind string) {
-	e.node.scheduler.unbindActor(e.uid, kind)
-}
-
-// Spawn derives a new actor.
-func (e *event) Spawn(creator Creator, opts ...ActorOption) (*Actor, error) {
-	return e.node.scheduler.spawn(creator, opts...)
-}
-
-// Kill kills an existing actor.
-func (e *event) Kill(kind, id string) bool {
-	return e.node.scheduler.kill(kind, id)
-}
-
-// Actor returns the actor with the given kind and ID.
-func (e *event) Actor(kind, id string) (*Actor, bool) {
-	return e.node.scheduler.load(kind, id)
-}
-
-// Invoke calls a function in a thread-safe manner.
-//
-// Inside a global handler, it calls proxy.Invoke; inside an actor processor, it calls
-// actor.Invoke. isBlock controls whether the call is blocking; it does not block by default.
-func (e *event) Invoke(fn func(), isBlock ...bool) error {
-	if actor := e.actor.Load(); actor != nil {
-		return actor.Invoke(fn, isBlock...)
-	} else {
-		return e.node.proxy.Invoke(fn, isBlock...)
-	}
-}
-
-// AfterFunc schedules f to run after d, matching the semantics of [time.AfterFunc].
-//
-// Inside a global handler, it calls proxy.AfterFunc; inside an actor processor, it calls
-// actor.AfterFunc.
-func (e *event) AfterFunc(d time.Duration, f func()) (*Timer, error) {
-	if actor := e.actor.Load(); actor != nil {
-		return actor.AfterFunc(d, f)
-	} else {
-		return e.node.proxy.AfterFunc(d, f)
-	}
-}
-
-// AfterInvoke schedules f to run after d in a thread-safe manner.
-//
-// Inside a global handler, it calls proxy.AfterInvoke; inside an actor processor, it calls
-// actor.AfterInvoke.
-func (e *event) AfterInvoke(d time.Duration, f func()) (*Timer, error) {
-	if actor := e.actor.Load(); actor != nil {
-		return actor.AfterInvoke(d, f)
-	} else {
-		return e.node.proxy.AfterInvoke(d, f)
-	}
-}
-
 // GetIP returns the client IP.
 func (e *event) GetIP() (string, error) {
 	if e.gid == "" {
@@ -395,57 +294,8 @@ func (e *event) NewMeshClient(target string) (transport.Client, error) {
 	return e.node.proxy.NewMeshClient(target)
 }
 
-// storeActor stores the current actor.
-func (e *event) storeActor(actor *Actor) {
-	e.actor.Store(actor)
-}
-
-// deleteActor deletes the current actor.
-func (e *event) deleteActor() {
-	e.actor.Store(nil)
-}
-
-// incrVersion increments the version.
-func (e *event) incrVersion() int32 {
-	return e.version.Add(1)
-}
-
-// decrVersion decrements the version.
-func (e *event) decrVersion() int32 {
-	return e.version.Add(-1)
-}
-
-// loadVersion returns the current version.
-func (e *event) loadVersion() int32 {
-	return e.version.Load()
-}
-
-// cancelDefer cancels the defer call stack.
-func (e *event) cancelDefer() {
-	if e.chain != nil {
-		e.chain.Cancel()
-	}
-}
-
-// recoverDefer recovers the defer call stack.
-func (e *event) recoverDefer() {
-	if e.chain != nil {
-		e.chain.Recover()
-	}
-}
-
-// releaseDefer releases the defer call stack.
-func (e *event) releaseDefer() {
-	if e.chain != nil {
-		e.chain.Release()
-	}
-}
-
-// compareVersionRecycle recycles the object when the version matches.
-func (e *event) compareVersionRecycle(version int32) {
-	if e.version.CompareAndSwap(version, 0) {
-		e.release()
-	}
+func (e *event) recycle() {
+	e.release()
 }
 
 // release releases the event object.
@@ -455,13 +305,10 @@ func (e *event) release() {
 	e.cid = 0
 	e.uid = 0
 	e.event = 0
-	e.version.Store(0)
-	e.actor.Store(nil)
+	e.actor = nil
 
-	if e.chain != nil {
-		e.chain.Release()
-		e.chain = nil
-	}
+	e.Cancel()
+	e.chain = nil
 
 	e.node.evtPool.Put(e)
 }
