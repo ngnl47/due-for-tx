@@ -2,6 +2,8 @@
 
 # due 基于Go语言开发的高性能分布式游戏服务器框架
 
+> tx 使用本仓库的 `main` 自主维护 Due。下方徽章及版本信息来自上游，tx 的接入方式与 Actor 接口见[架构说明](.harness/notes/architecture.md)。
+
 [![Build Status](https://github.com/dobyte/due/workflows/Go/badge.svg)](https://github.com/dobyte/due/actions)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/dobyte/due)](https://github.com/dobyte/due)
 [![Go Reference](https://pkg.go.dev/badge/github.com/dobyte/due/v2.svg)](https://pkg.go.dev/github.com/dobyte/due/v2)

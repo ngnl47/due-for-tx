@@ -1,6 +1,6 @@
 # due — A High-Performance Distributed Game Server Framework in Go
 
-English | [简体中文](README-ZH.md)
+English | [简体中文](README-ZH.md) | [due-for-tx · `main` 自主维护说明](.harness/notes/architecture.md)
 
 [![Build Status](https://github.com/dobyte/due/workflows/Go/badge.svg)](https://github.com/dobyte/due/actions)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/dobyte/due)](https://github.com/dobyte/due)
