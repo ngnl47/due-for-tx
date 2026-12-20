@@ -3,6 +3,7 @@ package drpc
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
@@ -47,4 +48,37 @@ func TestClientCloseDiscardsAcceptedUnwrittenTrigger(t *testing.T) {
 	if late.releases != 1 {
 		t.Fatal("拒绝的消息没有释放")
 	}
+}
+
+// 不允许依靠写者再次取帧才能关闭满载连接。
+func TestCloseWakesFullQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cli := &Client{opts: &ClientOptions{WriteQueueSize: 128}}
+		c := newClientConn(cli)
+		c.state.Store(connOpened)
+		cli.conns = []*ClientConn{c}
+		frames := make([]closeContractBuffer, cap(c.queue.Read())+1)
+		for i := range frames {
+			frames[i].Buffer = protocol.EncodeTriggerReq(0, cluster.Disconnect, 1, 100)
+			if i < len(frames)-1 {
+				if err := cli.Push(t.Context(), &frames[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		pending := make(chan error, 1)
+		go func() { pending <- cli.Push(t.Context(), &frames[len(frames)-1]) }()
+		synctest.Wait()
+		if err := cli.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if <-pending == nil {
+			t.Error("关闭后仍报告入队成功")
+		}
+		for i := range frames {
+			if frames[i].releases != 1 {
+				t.Fatalf("帧 %d 释放 %d 次", i, frames[i].releases)
+			}
+		}
+	})
 }

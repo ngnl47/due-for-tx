@@ -12,6 +12,7 @@
 package queue
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,13 +64,18 @@ func NewQueue[T any](size int32, timeout time.Duration, rw ...*sync.RWMutex) *Qu
 // When the write timeout is greater than 0 and the queue is full, a non-blocking write waits for
 // at most the timeout and then reports [errors.ErrWriteTimeout]. Pass block as true, or configure
 // a timeout <= 0, to block until the write succeeds.
-func (q *Queue[T]) Write(t T, block ...bool) (err error) {
+func (q *Queue[T]) Write(t T, block ...bool) error {
+	return q.WriteContext(context.Background(), t, block...)
+}
+
+// WriteContext 在队满时允许连接关闭唤醒持锁发送者。成功后由消费者接管数据。
+func (q *Queue[T]) WriteContext(ctx context.Context, t T, block ...bool) (err error) {
 	if q.rw != nil {
 		q.rw.RLock()
-		err = q.write(t, block...)
+		err = q.write(ctx, t, block...)
 		q.rw.RUnlock()
 	} else {
-		err = q.write(t, block...)
+		err = q.write(ctx, t, block...)
 	}
 
 	return
@@ -77,7 +83,7 @@ func (q *Queue[T]) Write(t T, block ...bool) (err error) {
 
 // write writes t to the queue. For a non-blocking write when the queue is full, it waits for the
 // write timeout before giving up.
-func (q *Queue[T]) write(t T, block ...bool) error {
+func (q *Queue[T]) write(ctx context.Context, t T, block ...bool) error {
 	switch q.state.Load() {
 	case Hanged:
 		return errors.ErrQueueHanged
@@ -85,27 +91,28 @@ func (q *Queue[T]) write(t T, block ...bool) error {
 		return errors.ErrQueueClosed
 	}
 
-	if q.timeout > 0 && (len(block) == 0 || !block[0]) {
-		select {
-		case q.ch <- t:
-			return nil
-		default:
-		}
-
-		timer := time.NewTimer(q.timeout)
-
-		select {
-		case q.ch <- t:
-			timer.Stop()
-			return nil
-		case <-timer.C:
-			return errors.ErrWriteTimeout
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	q.ch <- t
-
-	return nil
+	select {
+	case q.ch <- t:
+		return nil
+	default:
+	}
+	var timeout <-chan time.Time
+	if q.timeout > 0 && (len(block) == 0 || !block[0]) {
+		timer := time.NewTimer(q.timeout)
+		defer timer.Stop()
+		timeout = timer.C
+	}
+	select {
+	case q.ch <- t:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timeout:
+		return errors.ErrWriteTimeout
+	}
 }
 
 // Read returns the channel from which the queue's data is received. After receiving an item, the

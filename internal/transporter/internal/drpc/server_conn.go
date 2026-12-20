@@ -51,7 +51,7 @@ func newServerConn(svr *Server, conn *net.TCPConn) *ServerConn {
 	c.wg1 = &sync.WaitGroup{}
 	c.wg2 = &sync.WaitGroup{}
 	c.wg1.Go(func() { c.read(conn) })
-	c.wg2.Go(func() { c.write(c.conn) })
+	c.wg2.Go(func() { c.write(conn) })
 
 	return c
 }
@@ -68,7 +68,7 @@ func (c *ServerConn) Push(buf *buffer.NocopyBuffer) error {
 		return err
 	}
 
-	if err := c.queue.Write(buf); err != nil {
+	if err := c.queue.WriteContext(c.ctx, buf); err != nil {
 		c.rw.RUnlock()
 
 		buf.Release()
@@ -301,7 +301,11 @@ func (c *ServerConn) graceClose() error {
 		return errors.ErrConnectionClosed
 	}
 
-	err := c.queue.Write(buffer.NewBytes(nil))
+	signal := buffer.NewBytes(nil)
+	err := c.queue.WriteContext(c.ctx, signal)
+	if err != nil {
+		signal.Release()
+	}
 
 	c.rw.RUnlock()
 
@@ -317,6 +321,11 @@ func (c *ServerConn) graceClose() error {
 // It switches the state to closed and closes the connection without waiting for the write queue to
 // drain. It reports [errors.ErrConnectionClosed] when the connection is already closed.
 func (c *ServerConn) forceClose() error {
+	if c.state.Load() == connClosed {
+		return errors.ErrConnectionClosed
+	}
+	// 停止队列等待后才获取写锁，避免响应入队与关闭互相等待。
+	c.cancel()
 	c.rw.Lock()
 
 	if c.state.Swap(connClosed) == connClosed {
@@ -329,7 +338,6 @@ func (c *ServerConn) forceClose() error {
 		return errors.ErrConnectionClosed
 	}
 
-	c.cancel()
 	conn := c.conn
 	c.conn = nil
 	key := c.key
@@ -337,6 +345,8 @@ func (c *ServerConn) forceClose() error {
 
 	// The queue is not closed yet, so the write goroutine can only exit through ctx and no longer
 	// drains the remaining messages.
+	// 对端停读时，必须先中断写入，才能等待写者退出。
+	err := conn.Close()
 	c.wg2.Wait()
 
 	// Close the queue so that a replaying range loop terminates after reading the remaining
@@ -346,8 +356,6 @@ func (c *ServerConn) forceClose() error {
 	if key != "" {
 		c.svr.doCacheQueue(key, c.queue)
 	}
-
-	err := conn.Close()
 
 	c.wg1.Wait()
 	c.svr.deleteConn(conn)
@@ -387,7 +395,7 @@ func (c *ServerConn) doHandshake(seq uint64, buf buffer.Buffer) error {
 		}
 	}
 
-	if err := c.queue.Write(buf); err != nil {
+	if err := c.queue.WriteContext(c.ctx, buf); err != nil {
 		buf.Release()
 		return err
 	}
@@ -397,7 +405,7 @@ func (c *ServerConn) doHandshake(seq uint64, buf buffer.Buffer) error {
 
 	if queue, ok := c.svr.doLoadQueue(c.key); ok {
 		for buf = range queue.Read() {
-			if err := c.queue.Write(buf); err != nil {
+			if err := c.queue.WriteContext(c.ctx, buf); err != nil {
 				buf.Release()
 				log.Warnf("write cache message failed: %v", err)
 			}

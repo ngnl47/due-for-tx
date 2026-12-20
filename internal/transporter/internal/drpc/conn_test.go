@@ -261,7 +261,7 @@ func TestServerConnPush(t *testing.T) {
 	})
 
 	t.Run("alived", func(t *testing.T) {
-		conn := &ServerConn{queue: queue.NewQueue[buffer.Buffer](4, time.Second)}
+		conn := &ServerConn{ctx: t.Context(), queue: queue.NewQueue[buffer.Buffer](4, time.Second)}
 		conn.state.Store(connAlived)
 
 		if err := conn.Push(protocol.EncodeGetStateRes(1, codes.OK, cluster.Work)); err != nil {
@@ -273,7 +273,7 @@ func TestServerConnPush(t *testing.T) {
 		q := queue.NewQueue[buffer.Buffer](4, time.Second)
 		q.Close()
 
-		conn := &ServerConn{queue: q}
+		conn := &ServerConn{ctx: t.Context(), queue: q}
 		conn.state.Store(connAlived)
 
 		if err := conn.Push(protocol.EncodeGetStateRes(1, codes.OK, cluster.Work)); err == nil {

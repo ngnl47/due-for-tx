@@ -31,6 +31,8 @@ type session struct {
 }
 
 type ClientConn struct {
+	ctx           context.Context
+	cancel        context.CancelFunc
 	cli           *Client                     // Client
 	epoch         uint64                      // Connection epoch
 	mu            sync.Mutex                  // Guards dialing and state transitions
@@ -47,6 +49,7 @@ type ClientConn struct {
 
 func newClientConn(cli *Client) *ClientConn {
 	c := &ClientConn{}
+	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.cli = cli
 	c.epoch = cli.doGenEpoch()
 	c.state.Store(connClosed)
@@ -237,7 +240,7 @@ func (c *ClientConn) doPush(buf buffer.Buffer) error {
 	}
 
 	c.rw.RLock()
-	err := c.queue.Write(buf)
+	err := c.queue.WriteContext(c.ctx, buf)
 	c.rw.RUnlock()
 
 	return err
@@ -490,6 +493,8 @@ func (c *ClientConn) close() {
 // It closes the session and the message queue, releases the backlog of messages and fully
 // reclaims the connection's resources.
 func (c *ClientConn) destroy() {
+	// 先唤醒队满时持有读锁的发送者，再等待写锁关闭队列。
+	c.cancel()
 	c.mu.Lock()
 	s := c.session.Load()
 	c.session.Store(nil)
